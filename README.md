@@ -557,14 +557,13 @@ does not require a `workboard.toml` for them.
 
 ## Moving to another machine
 
-Everything a new machine needs to run the project should be in git. What git cannot hold is work in flight and Workboard's own history, and `workboard move-check` lists both.
+Run the delivery queue on one host at a time. Use the source host for steps 1–4.
 
-1. **Drain:** `workboard drain`. Workers finish reviews and landing; nothing new is authored.
-2. **Wait** until `workboard status` shows nothing `CLAIMED`, `REVIEWING`, `AWAITING_REVIEW` or `LANDING` and `workboard jobs --active` has no running jobs. A `NEEDS_TAKEOVER` task keeps its worktree; land it with `workboard worker --harness <h> --once` after `workboard resume`, or leave it and copy its worktree.
-3. **Check and archive:** `workboard move-check`. It reports running jobs separately and exits nonzero if one is still running or unique work remains: no local ref with commits that have no equivalent patch on main (a branch already landed by cherry-pick or rebase is shown but not counted), no stash, no worktree with uncommitted files, no task in flight. Run `workboard move-archive --apply` to snapshot dirty worktrees onto `refs/recovery/<date>/worktrees/<name>` without touching their index, push every unique ref and stash to `refs/archive/<date>/` on the remote without forcing, and confirm every pushed commit on the remote.
-4. **Stop the workers:** `workboard down`, then wait for them to exit.
-5. **Copy the state** it lists (`.workboard/workboard.db` keeps task history, attempts, builds, sign-off and audit findings; `handoffs/`, `builds/` and `audits/` keep their evidence; `logs/` is optional) to the same place under the new clone.
-6. **On the new machine:** clone, install the project's toolchain and the agent CLIs, sign each CLI in, copy the state, restore any archived task branches with `git fetch origin 'refs/archive/<date>/heads/*:refs/heads/*'`, then `workboard sync`, `workboard resume` and `workboard up`.
+1. Run `workboard drain` and inspect `workboard status`. Let active authors, reviewers and landings finish. For each `NEEDS_TAKEOVER` task, record the branch, worktree and next action so its successor can resume.
+2. Run `workboard jobs --active`. Wait for jobs marked `starting` or `running`. For an `unknown` job, check the process on its recorded host and the command’s result. A stale heartbeat alone cannot establish that the job finished. Check any builds started outside `workboard run` with their own runner. If an integration sets `WORKBOARD_ACTIVITY_STATE`, run the jobs check with that same setting. `move-check` reads only the project database.
+3. Stop the workers with `workboard down` and wait for them to exit. Fetch the configured Git remote and run `workboard move-check`. Inspect unique refs, stashes, detached commits, dirty worktrees and tasks in flight. Preview `workboard move-archive`, then use `workboard move-archive --apply` to publish the intended recovery refs. Check the confirmed commits and any skipped files against the inventory. Give any unique detached commit a branch before archiving it. Archiving leaves the source worktrees intact, so a dirty tree can still appear in the next check.
+4. Preserve the local state listed by `move-check` after closing processes that write to it. The database holds queue history, jobs and inboxes. Handoffs, builds and audits also have evidence files. Include any separate activity state directory if its job and message history should travel. Keep the source available until the destination is verified.
+5. On the destination, clone the repository, install the project toolchain and agent CLIs, and sign in. Restore the saved state. List archived refs with `git ls-remote origin 'refs/archive/<date>/*'`, substituting the archive date and configured remote. Fetch the exact ref for each unfinished task, verify its commit against the handoff and restore its worktree. Run `workboard sync` and inspect `workboard status` before `workboard resume` and `workboard up`.
 
 [docs/multi-machine.md](docs/multi-machine.md) is the separate design for running workers on several machines at once.
 

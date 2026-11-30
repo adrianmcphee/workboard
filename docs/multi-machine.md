@@ -171,4 +171,4 @@ Step 2 changes single-machine behaviour slightly (a takeover no longer sees unco
 
 ## Tests
 
-The existing suite runs every case through `LocalQueue`. The multi-machine suite reuses the same cases with a coordinator in one thread and two workers that each have their own clone of the remote, plus cases for a lost reply, a coordinator restart mid-task and a worker that pushes one commit and reports another.
+The proposed test plan would run the existing queue cases through `LocalQueue`. A multi-machine suite would reuse the same cases with a coordinator in one thread and two workers that each have their own clone of the remote, plus cases for a lost reply, a coordinator restart mid-task and a worker that pushes one commit and reports another.

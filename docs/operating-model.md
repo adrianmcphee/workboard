@@ -93,6 +93,12 @@ Nothing is lost when a worker dies. Its lease expires, the task returns to the q
 
 For a worktree in a state nobody understands: record its status and diff, keep a reference to its tip, and extract what is useful as a fresh small task from current main. Never merge the old branch.
 
+## Moving an unfinished task to another host
+
+The outgoing author records the task ID, branch, exact commit, outstanding worktree changes and the last check run with its result. For a check still in progress, include its host, session and job ID so the operator can locate it with `workboard jobs`. A message acknowledgement records receipt. Task custody stays with the source queue until the handoff.
+
+Before resuming, the incoming author verifies the commit against the agreed remote ref, restores any outstanding edits and checks the task status. An archived commit preserves work for recovery. A landing requires the guarded commit on the configured remote main branch. Follow the [machine move procedure](../README.md#moving-to-another-machine) for the queue and evidence.
+
 ## Scaling limits
 
 The model as implemented assumes one machine: leases are checked against local processes, the landing lock is a local file lock, and worktrees are local directories. Past the capacity of one machine the same rules hold, and the landing step becomes a single integrator that other hosts hand finished branches to. [multi-machine.md](multi-machine.md) is that design.

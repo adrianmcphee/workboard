@@ -2,6 +2,8 @@
 
 Context for coding agents working with this repository. Read all of it before acting. [README.md](README.md) is the user guide; this file tells you what you need to act correctly.
 
+For a machine handoff, follow the [operator steps](README.md#moving-to-another-machine) and the [Git handoff agreement](docs/operating-model.md#moving-an-unfinished-task-to-another-host).
+
 ## What Workboard is
 
 Workboard runs coding agents from several subscriptions (Claude Code, Codex and any other agent CLI that runs unattended) on one git repository at once, as one delivery pipeline. It is a work queue plus a control room:
@@ -123,7 +125,7 @@ To check and steer a running fleet:
 - `workboard directive set --mode instruction|pause_claims|wrap_up|cancel_builds|abort_leases --message "..."` (with optional `--harness`, `--role author|review|audit|interactive`, `--task <glob>`, `--ttl-min <n>`, `--kill-builds`) sends live instructions, pauses scoped claims, wraps up mid-turn work, stops tracked compiles, or aborts matching leases without spending attempts (`workboard directive list`, `workboard directive clear <id>|--all`).
 - `workboard audit open|status|jobs|findings|show|decide|requeue|reconcile|report` runs build audits and tracks findings (`F-NNNN`) through root causes (`RC-NNNN`) to verified fixes.
 - `workboard run --session <name> -- <command>` records a foreground job, `workboard jobs` inspects it, and `workboard message send|inbox|ack` manages a local session inbox.
-- `workboard move-check` reports everything unique to this host before moving machines, and `workboard move-archive --apply` snapshots dirty worktrees on a scratch index, pushes unique refs and stashes to `refs/archive/<date>/`, and confirms them on the remote.
+- `workboard move-check` inventories project Git work, in-flight tasks and managed jobs in the project database before moving machines, and `workboard move-archive --apply` snapshots dirty worktrees on a scratch index, pushes unique refs and stashes to `refs/archive/<date>/`, and confirms them on the remote.
 
 ### Rules when operating Workboard
 
@@ -187,7 +189,7 @@ Keep all of these. A change that needs to break one needs the user's agreement f
 ### Making a change
 
 1. Read the module that owns the behaviour (see the layout) and its tests.
-2. Write or change a test first. `tests/test_flow.py` drives the real worker loop end to end, `tests/test_queue.py` covers the state machine, `tests/test_control_room.py` covers usage, prompts, builds, interventions and the dashboard, `tests/test_audit.py` covers audits, `tests/test_compile_queue.py` covers compile slots and warm checkouts, `tests/test_directives.py` covers live directives, build cancellation and review guards, and `tests/test_move_check.py` covers `move-check` and `move-archive`. `tests/fake_agent.py` stands in for an agent CLI: it reads the `<!-- workboard role=... -->` header of its prompt and acts on it.
+2. Write or change a test first. `tests/test_flow.py` drives the real worker loop end to end, `tests/test_queue.py` covers the state machine, `tests/test_control_room.py` covers usage, prompts, builds, interventions and the dashboard, `tests/test_audit.py` covers audits, `tests/test_compile_queue.py` covers compile slots and warm checkouts, `tests/test_directives.py` covers live directives, build cancellation and review guards, `tests/test_activity.py` covers foreground jobs and session inboxes, and `tests/test_move_check.py` covers `move-check` and `move-archive`. `tests/fake_agent.py` stands in for an agent CLI: it reads the `<!-- workboard role=... -->` header of its prompt and acts on it.
 3. Run the suite: `python3 -m unittest discover -s tests -t .` It needs git and no network.
 4. When behaviour or configuration changes, update in the same change: [README.md](README.md), `template.py` for any `workboard.toml` key, this file if a rule or the layout changes, and [CHANGELOG.md](CHANGELOG.md).
 

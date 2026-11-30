@@ -9,6 +9,8 @@ Thanks for helping. Workboard is small on purpose, so the bar for a change is th
 
 ## Making a change
 
+The steps below are for external contributions to Workboard. Projects using Workboard’s delivery queue follow the [trunk operating model](docs/operating-model.md).
+
 1. Fork and branch from `main`.
 2. Add or change a test that fails without your change.
 3. Run the suite: `python3 -m unittest discover -s tests -t .` It needs git and no network.
