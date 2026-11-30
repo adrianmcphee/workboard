@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `workboard run` and `workboard jobs` track foreground commands by session, including work outside a task lease. `move-check` shows jobs with no recorded exit and flags those still running.
+- `workboard message send|inbox|ack` adds a durable local inbox for named sessions.
+
 - `workboard finish-only on|off`: claims hand out reviews, takeovers and landing, and take over audit jobs that already ran, but never start a `READY` task or a never-run audit job; such a claim returns `finish_only`. A task claimed by name still starts.
 - `workboard landing-hold on|off`: while held, the landing step returns `landing_hold_all` without touching the queue or git, so main stays at its commit (for example while a release workflow builds from it and checks its commit is still main's tip at publish). `workboard land` reports the hold. Both switches show in status, the dashboard and as interventions.
 - Foreground builds: every author, review and audit prompt tells the agent to run each build and test in the foreground and never end its turn waiting for a background notification. Harnesses that launch Claude Code run with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` unless their `env` sets it.

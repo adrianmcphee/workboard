@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime
 import json
+import os
+import shlex
 from pathlib import Path
 import sys
 
-from . import __version__, audits, builds, compile_queue, config, control, dashboard, directives, interventions, movecheck, queue, store, tasks, template, train, usage, worker
+from . import __version__, activity, audits, builds, compile_queue, config, control, dashboard, directives, interventions, movecheck, queue, store, tasks, template, train, usage, worker
 
 
 def _open(args: argparse.Namespace):
@@ -206,7 +209,7 @@ def cmd_move_check(args: argparse.Namespace) -> int:
     cfg, conn = _open(args)
     report = movecheck.check(cfg, conn)
     print(json.dumps(report, indent=2) if args.json else "\n".join(movecheck.lines(report)))
-    return 1 if report["would_lose"] else 0
+    return 1 if report["would_lose"] or report["jobs_running"] else 0
 
 
 def cmd_move_archive(args: argparse.Namespace) -> int:
@@ -439,6 +442,58 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _activity_config(args: argparse.Namespace) -> config.Config:
+    root = args.root or os.environ.get("WORKBOARD_ROOT")
+    return config.load(Path(root) if root else None)
+
+
+def _activity_database(args: argparse.Namespace) -> Path:
+    if state := os.environ.get("WORKBOARD_ACTIVITY_STATE"):
+        return Path(state).expanduser().resolve() / "workboard.db"
+    return _activity_config(args).db
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve() if args.root else Path.cwd()
+    if not os.environ.get("WORKBOARD_ACTIVITY_STATE"):
+        root = _activity_config(args).root
+    cwd = Path(args.cwd).resolve() if args.cwd else root if args.root else Path.cwd()
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    with closing(store.connect_database(_activity_database(args))) as conn:
+        return activity.run(conn, command, cwd=cwd, root=root, session=args.session, harness=args.harness,
+                            task=args.task, private=args.private)
+
+
+def cmd_jobs(args: argparse.Namespace) -> int:
+    with closing(store.connect_database(_activity_database(args))) as conn:
+        rows = activity.jobs(conn, session=args.session, active=args.active)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        for row in rows:
+            command = shlex.join(row["argv"]) if row["argv"] else "[private command]"
+            status = f"exit {row['exit_code']}" if row["state"] == "exited" else row["state"]
+            print(f"{row['id']}  {row['host']}/{row['session']}  {status}  {command}")
+    return 0
+
+
+def cmd_message(args: argparse.Namespace) -> int:
+    with closing(store.connect_database(_activity_database(args))) as conn:
+        if args.message_cmd == "send":
+            print(activity.send(conn, args.session, args.body))
+        elif args.message_cmd == "ack":
+            activity.acknowledge(conn, args.session, args.id)
+        else:
+            rows = activity.inbox(conn, args.session, include_acknowledged=args.all)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                for row in rows:
+                    state = "acknowledged" if row["acknowledged_at"] is not None else "pending"
+                    print(f"{row['id']}  {state}  {row['body']}")
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="workboard", description="A work queue and control room for parallel coding agents.")
     top.add_argument("--version", action="version", version=__version__)
@@ -479,13 +534,35 @@ def parser() -> argparse.ArgumentParser:
         ).add_argument("state", choices=("on", "off"))
     add("landing-hold", cmd_landing_hold, "hold every landing so main stays where it is (for example during a release)"
         ).add_argument("state", choices=("on", "off"))
-    add("move-check", cmd_move_check, "what would be lost moving this project to another machine (exit 1 if anything)"
+    add("move-check", cmd_move_check, "check for unarchived work or running jobs before moving"
         ).add_argument("--json", action="store_true")
     p = add("move-archive", cmd_move_archive, "snapshot dirty worktrees and push unique refs/stashes to refs/archive/<date>/")
     p.add_argument("--apply", action="store_true", help="snapshot, push and confirm on the remote (default: dry run)")
     p.add_argument("--date", help="archive folder date (default: today YYYY-MM-DD)")
     p.add_argument("--max-file-mb", type=int, default=50)
     p.add_argument("--json", action="store_true")
+    p = add("run", cmd_run, "run a foreground command and record its outcome")
+    for flag in ("session", "harness", "task"):
+        p.add_argument(f"--{flag}", default="")
+    p.add_argument("--cwd", help="directory in which to run the command")
+    p.add_argument("--private", action="store_true", help="record the job without storing any arguments")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p = add("jobs", cmd_jobs, "show the latest recorded jobs")
+    p.add_argument("--session")
+    p.add_argument("--active", action="store_true", help="show jobs with no recorded exit")
+    p.add_argument("--json", action="store_true")
+    p = add("message", cmd_message, "send, read or acknowledge a session message")
+    messages = p.add_subparsers(dest="message_cmd", required=True)
+    p = messages.add_parser("send")
+    p.add_argument("session")
+    p.add_argument("body")
+    p = messages.add_parser("inbox")
+    p.add_argument("session")
+    p.add_argument("--all", action="store_true", help="include acknowledged messages")
+    p.add_argument("--json", action="store_true")
+    p = messages.add_parser("ack")
+    p.add_argument("session")
+    p.add_argument("id")
     p = add("directive", cmd_directive, "broadcast scoped instructions, pause claims, wrap up or cancel builds")
     dsub = p.add_subparsers(dest="directive_cmd", required=True)
     ds = dsub.add_parser("set", help="add an active directive")

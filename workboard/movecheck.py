@@ -8,12 +8,12 @@ import sqlite3
 import subprocess
 import tempfile
 
-from . import gitops, queue, store
+from . import activity, gitops, queue, store
 from .config import Config
 
 ARCHIVE_SKIP_PREFIXES = ("refs/remotes/", "refs/tags/", "refs/archive/", "refs/stash")
 
-STATE_PARTS = (("workboard.db", "queue, attempts, events and audit records"),
+STATE_PARTS = (("workboard.db", "queue, attempts, events, audits, jobs and session messages"),
                ("handoffs", "prompts, takeover notes, review verdicts"),
                ("builds", "build records and sign-off verdicts"),
                ("audits", "audit evidence, findings and reports"),
@@ -73,10 +73,14 @@ def check(cfg: Config, conn: sqlite3.Connection) -> dict[str, object]:
         "SELECT status, COUNT(*) FROM tasks WHERE status IN ('READY','BLOCKED','NEEDS_TRIAGE') GROUP BY status")}
     state_paths = [{"path": str(cfg.state / name), "holds": what, "bytes": _size(cfg.state / name)}
                    for name, what in STATE_PARTS if (cfg.state / name).exists()]
+    jobs = [{key: job[key] for key in ("id", "host", "session", "task", "cwd", "state")}
+            for job in activity.jobs(conn, session=None, active=True)]
+    jobs_running = any(job["state"] in ("starting", "running") for job in jobs)
     would_lose = (any(r["unique"] for r in refs) or bool(stashes) or bool(flying)
                   or any(w["dirty"] or w["detached_unique"] for w in worktrees))
     return {"would_lose": would_lose, "draining": queue.draining(conn), "refs": refs, "stashes": stashes,
-            "worktrees": worktrees, "tasks_in_flight": flying, "tasks_waiting": waiting, "state_paths": state_paths}
+            "worktrees": worktrees, "tasks_in_flight": flying, "tasks_waiting": waiting,
+            "jobs_without_exit": jobs, "jobs_running": jobs_running, "state_paths": state_paths}
 
 
 def lines(report: dict[str, object]) -> list[str]:
@@ -96,10 +100,15 @@ def lines(report: dict[str, object]) -> list[str]:
     flying = report["tasks_in_flight"]
     out.append("tasks in flight: " + ("  ".join(f"{k}={v}" for k, v in sorted(flying.items())) or "none")  # type: ignore[union-attr]
                + ("" if report["draining"] or not flying else "  (run `workboard drain` and let them land)"))
+    jobs = report["jobs_without_exit"]
+    out.append(f"managed jobs without a recorded exit: {len(jobs)}")
+    out += [f"  {job['state']} {job['id']} {job['host']}/{job['session']} in {job['cwd']}" for job in jobs]
     waiting = report["tasks_waiting"]
     if waiting:
         out.append("tasks waiting: " + "  ".join(f"{k}={v}" for k, v in sorted(waiting.items()))  # type: ignore[union-attr]
                    + "  (their definitions are in git; their history is in the database)")
+    if report["jobs_running"]:
+        out.append("wait for managed jobs to finish before moving")
     out.append("copy after the drain, with workers stopped:")
     out += [f"  {p['path']}  {p['bytes'] / 2**20:.1f} MiB  ({p['holds']})" for p in report["state_paths"]]  # type: ignore[union-attr]
     out.append("nothing unique would be lost" if not report["would_lose"] else

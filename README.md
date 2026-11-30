@@ -516,13 +516,52 @@ workboard directive clear --all
 
 `.workboard/` and `.worktrees/` are local and belong in `.gitignore`.
 
+## Interactive jobs and session messages
+
+Use a distinct session name for each terminal or agent that needs to report
+its work, even when it has no task lease.
+
+```sh
+workboard run --session studio --harness codex -- cargo test --locked --lib
+workboard jobs --session studio --active
+workboard jobs --session studio --json
+```
+
+Run commands in the foreground. Workboard records the host, session, harness,
+optional `--task`, working directory, Git commit, arguments, PID, and exit code.
+Nested `workboard run` calls inherit the session and link to their parent job.
+Use `--cwd` to select a different working directory. A missing exit with an
+expired heartbeat appears as `unknown`. Commands launched outside the wrapper
+are visible only to any separate instrumentation they use, such as the compile
+queue.
+
+Common credential flags are redacted. Use `--private` whenever arguments
+contain sensitive values in any other form. Command output still goes to the
+terminal and is not stored by this wrapper.
+
+```sh
+workboard message send studio "Finish your current check and leave a handoff."
+workboard message inbox studio
+workboard message ack studio <message-id>
+workboard message inbox studio --all
+```
+
+A session is registered on its first managed command. Messages are durable
+local text. Reading the inbox leaves messages pending until the session
+explicitly acknowledges them. Agents can poll their inbox between commands.
+The existing directives still provide live operator controls.
+
+An integrating tool can set `WORKBOARD_ACTIVITY_STATE` to a separate local
+state directory for these three commands. This uses its own database and
+does not require a `workboard.toml` for them.
+
 ## Moving to another machine
 
 Everything a new machine needs to run the project should be in git. What git cannot hold is work in flight and Workboard's own history, and `workboard move-check` lists both.
 
 1. **Drain:** `workboard drain`. Workers finish reviews and landing; nothing new is authored.
-2. **Wait** until `workboard status` shows nothing `CLAIMED`, `REVIEWING`, `AWAITING_REVIEW` or `LANDING`. A `NEEDS_TAKEOVER` task keeps its worktree; land it with `workboard worker --harness <h> --once` after `workboard resume`, or leave it and copy its worktree.
-3. **Check and archive:** `workboard move-check`. It exits 0 only when nothing unique remains: no local ref with commits that have no equivalent patch on main (a branch already landed by cherry-pick or rebase is shown but not counted), no stash, no worktree with uncommitted files, no task in flight. Run `workboard move-archive --apply` to snapshot dirty worktrees onto `refs/recovery/<date>/worktrees/<name>` without touching their index, push every unique ref and stash to `refs/archive/<date>/` on the remote without forcing, and confirm every pushed commit on the remote.
+2. **Wait** until `workboard status` shows nothing `CLAIMED`, `REVIEWING`, `AWAITING_REVIEW` or `LANDING` and `workboard jobs --active` has no running jobs. A `NEEDS_TAKEOVER` task keeps its worktree; land it with `workboard worker --harness <h> --once` after `workboard resume`, or leave it and copy its worktree.
+3. **Check and archive:** `workboard move-check`. It reports running jobs separately and exits nonzero if one is still running or unique work remains: no local ref with commits that have no equivalent patch on main (a branch already landed by cherry-pick or rebase is shown but not counted), no stash, no worktree with uncommitted files, no task in flight. Run `workboard move-archive --apply` to snapshot dirty worktrees onto `refs/recovery/<date>/worktrees/<name>` without touching their index, push every unique ref and stash to `refs/archive/<date>/` on the remote without forcing, and confirm every pushed commit on the remote.
 4. **Stop the workers:** `workboard down`, then wait for them to exit.
 5. **Copy the state** it lists (`.workboard/workboard.db` keeps task history, attempts, builds, sign-off and audit findings; `handoffs/`, `builds/` and `audits/` keep their evidence; `logs/` is optional) to the same place under the new clone.
 6. **On the new machine:** clone, install the project's toolchain and the agent CLIs, sign each CLI in, copy the state, restore any archived task branches with `git fetch origin 'refs/archive/<date>/heads/*:refs/heads/*'`, then `workboard sync`, `workboard resume` and `workboard up`.

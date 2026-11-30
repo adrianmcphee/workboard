@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import sqlite3
 import time
 from typing import Iterator
@@ -173,6 +174,36 @@ CREATE TABLE IF NOT EXISTS directives (
   message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS directives_active ON directives (active, seq);
+CREATE TABLE IF NOT EXISTS activity_sessions (
+  name TEXT PRIMARY KEY,
+  created_at REAL NOT NULL,
+  last_seen_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS activity_jobs (
+  id TEXT PRIMARY KEY,
+  session TEXT NOT NULL REFERENCES activity_sessions(name),
+  parent_id TEXT REFERENCES activity_jobs(id),
+  host TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  task TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  head TEXT,
+  argv_json TEXT NOT NULL,
+  pid INTEGER,
+  started_at REAL NOT NULL,
+  heartbeat_at REAL NOT NULL,
+  finished_at REAL,
+  exit_code INTEGER
+);
+CREATE INDEX IF NOT EXISTS activity_jobs_started ON activity_jobs(started_at);
+CREATE TABLE IF NOT EXISTS activity_messages (
+  id TEXT PRIMARY KEY,
+  session TEXT NOT NULL REFERENCES activity_sessions(name),
+  body TEXT NOT NULL,
+  sent_at REAL NOT NULL,
+  acknowledged_at REAL
+);
+CREATE INDEX IF NOT EXISTS activity_messages_session ON activity_messages(session, sent_at);
 CREATE TABLE IF NOT EXISTS active_builds (
   build_id TEXT PRIMARY KEY,
   pid INTEGER NOT NULL,
@@ -193,8 +224,12 @@ IN_FLIGHT = ("CLAIMED", "AWAITING_REVIEW", "REVIEWING", "LANDING", "NEEDS_TAKEOV
 
 
 def connect(cfg: Config) -> sqlite3.Connection:
-    cfg.state.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(cfg.db), timeout=60.0, isolation_level=None)
+    return connect_database(cfg.db)
+
+
+def connect_database(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=60.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=60000")

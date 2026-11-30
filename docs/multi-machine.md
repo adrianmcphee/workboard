@@ -4,6 +4,11 @@ Workboard runs every worker for a project on one host. This document is the desi
 
 Moving a project from one host to another is a different, supported operation: see "Moving to another machine" in the [README](../README.md), `workboard move-check` and `workboard move-archive`.
 
+`workboard run`, `jobs`, and `message` capture local command activity and session
+handoffs in SQLite today. A future coordinator can accept the same job and
+message records over its API. Host authentication and cross-host inbox delivery
+are part of that coordinator work.
+
 ## Why
 
 - **Compute.** Agents that build and test saturate one machine long before the queue runs out of work.

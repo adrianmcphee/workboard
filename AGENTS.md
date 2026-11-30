@@ -122,6 +122,7 @@ To check and steer a running fleet:
 - `workboard finish-only on|off` finishes started work (reviews, takeovers, landing) and starts nothing new; `workboard landing-hold on|off` holds every landing so main does not move.
 - `workboard directive set --mode instruction|pause_claims|wrap_up|cancel_builds|abort_leases --message "..."` (with optional `--harness`, `--role author|review|audit|interactive`, `--task <glob>`, `--ttl-min <n>`, `--kill-builds`) sends live instructions, pauses scoped claims, wraps up mid-turn work, stops tracked compiles, or aborts matching leases without spending attempts (`workboard directive list`, `workboard directive clear <id>|--all`).
 - `workboard audit open|status|jobs|findings|show|decide|requeue|reconcile|report` runs build audits and tracks findings (`F-NNNN`) through root causes (`RC-NNNN`) to verified fixes.
+- `workboard run --session <name> -- <command>` records a foreground job, `workboard jobs` inspects it, and `workboard message send|inbox|ack` manages a local session inbox.
 - `workboard move-check` reports everything unique to this host before moving machines, and `workboard move-archive --apply` snapshots dirty worktrees on a scratch index, pushes unique refs and stashes to `refs/archive/<date>/`, and confirms them on the remote.
 
 ### Rules when operating Workboard
@@ -154,6 +155,7 @@ workboard/            the package; the `workboard` command is workboard.cli:main
   builds.py           runs builds, writes manifests, records sign-off verdicts
   audits.py           audits of a build: audit jobs and their leases, findings, triage, fix reconciliation, reports
   interventions.py    the decisions shown to a person, with the command that takes each
+  activity.py         foreground job tracking and local session messages
   directives.py       scoped operator directives and tracked active compiles
   movecheck.py        `workboard move-check` and `move-archive`: audit and archive local work before moving machines
   control.py          starts, resizes and stops workers; the closed list of dashboard operations
