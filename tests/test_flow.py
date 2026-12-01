@@ -134,6 +134,22 @@ class Landing(ProjectCase):
         self.assertTrue(self.cfg.worktree("unbound").is_dir())
         self.assertNotIn("unbound.txt", self.remote_files())
 
+    def test_delegated_landing_keeps_a_new_commit_outside_the_landed_candidate(self) -> None:
+        self.task("keep")
+        self.sync()
+        self.work("alpha")
+        worktree = self.cfg.worktree("keep")
+        source = sh(worktree, "git", "rev-parse", "HEAD")
+        self.cfg = replace(self.cfg, land_command=(
+            'git push origin HEAD:refs/heads/main && '
+            'git commit --allow-empty -m "additional local work"'
+        ))
+        self.work("beta")
+        row = self.row("keep")
+        self.assertEqual((row["status"], row["landed_sha"]), ("DONE", source))
+        self.assertTrue(worktree.is_dir())
+        self.assertNotEqual(sh(worktree, "git", "rev-parse", "HEAD"), source)
+
     def test_conflict_with_main_goes_back_with_the_file_named_and_main_untouched(self) -> None:
         self.task("clash", body="FAKE:file=shared.txt")
         self.sync()

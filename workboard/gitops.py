@@ -97,9 +97,12 @@ def land_lock(cfg: Config, blocking: bool = True) -> Iterator[bool]:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def delegated_land(cfg: Config, worktree: Path, log: Path, env: dict[str, str]) -> tuple[bool, str]:
+def delegated_land(cfg: Config, worktree: Path, log: Path, env: dict[str, str],
+                   candidate_sha: str | None) -> tuple[bool, str]:
     with land_lock(cfg), tempfile.TemporaryDirectory(prefix="workboard-land-") as directory:
         source = head(worktree)
+        if candidate_sha is not None and source != candidate_sha:
+            return False, "the worktree no longer matches the approved candidate"
         receipt = Path(directory) / "result"
         command_env = {
             **os.environ, **compile_queue.env(cfg), **env,
@@ -127,7 +130,8 @@ def delegated_land(cfg: Config, worktree: Path, log: Path, env: dict[str, str]) 
         return True, landed
 
 
-def land(cfg: Config, task_id: str, branch: str, log: Path) -> tuple[bool, str]:
+def land(cfg: Config, task_id: str, branch: str, log: Path,
+         candidate_sha: str | None = None) -> tuple[bool, str]:
     """Put one reviewed branch on main. Returns (True, landed sha) or (False, reason).
 
     Rebase and guards run outside the lock. The lock covers only fetch, check and push, and the
@@ -140,7 +144,7 @@ def land(cfg: Config, task_id: str, branch: str, log: Path) -> tuple[bool, str]:
         return False, "worktree has uncommitted changes"
     env = {"WORKBOARD_TASK": task_id, "WORKBOARD_BRANCH": branch}
     if cfg.land_command:
-        return delegated_land(cfg, worktree, log, env)
+        return delegated_land(cfg, worktree, log, env, candidate_sha)
     for _ in range(PUSH_RETRIES):
         fetch(cfg)
         if has_merges(cfg, worktree):
@@ -165,17 +169,26 @@ def land(cfg: Config, task_id: str, branch: str, log: Path) -> tuple[bool, str]:
     return False, "main kept moving; push was rejected repeatedly"
 
 
-def retire(cfg: Config, task_id: str, branch: str, landed_sha: str) -> str:
+def retire(cfg: Config, task_id: str, branch: str, landed_sha: str,
+           candidate_sha: str | None = None) -> str:
     """Remove a landed task's worktree and branch. Never forces: a dirty worktree is left in place."""
     worktree = cfg.worktree(task_id)
     if (worktree / ".git").exists():
         if dirty(worktree):
             return "kept: worktree has uncommitted changes"
+        if cfg.land_command and head(worktree) not in (candidate_sha, landed_sha):
+            return "kept: worktree moved past the candidate after landing"
         removed = git(cfg.repo, "worktree", "remove", str(worktree))
         if removed.returncode:
             return f"kept: {removed.stderr.strip()[-200:]}"
     tip = git(cfg.repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").stdout.strip()
-    if tip and (tip == landed_sha or is_landed(cfg, tip) or bool(cfg.land_command)):
+    if tip and cfg.land_command:
+        if tip not in (candidate_sha, landed_sha):
+            return "kept: branch moved past the candidate after landing"
+        removed = git(cfg.repo, "branch", "-D", branch)
+        if removed.returncode:
+            return f"kept: {removed.stderr.strip()[-200:]}"
+    elif tip and (tip == landed_sha or is_landed(cfg, tip)):
         git(cfg.repo, "branch", "-D", branch)
     return "retired"
 

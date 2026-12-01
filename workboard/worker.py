@@ -50,8 +50,9 @@ def land_task(cfg: Config, conn: sqlite3.Connection, task_id: str, branch: str, 
     if queue.landing_held(conn) or not queue.take_landing(conn, task_id, worker, os.getpid()):
         return "LANDING"
     log = log_path(cfg, task_id, "workboard", "land")
+    candidate_sha = conn.execute("SELECT candidate_sha FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0]
     try:
-        ok, detail = gitops.land(cfg, task_id, branch, log)
+        ok, detail = gitops.land(cfg, task_id, branch, log, candidate_sha)
     except Exception as exc:
         ok, detail = False, f"landing error: {exc}"[:400]
     if ok:
@@ -61,7 +62,7 @@ def land_task(cfg: Config, conn: sqlite3.Connection, task_id: str, branch: str, 
         except Exception as exc:  # a landed slice stays landed; the next reconcile catches up
             with store.write(conn):
                 store.event(conn, worker, "audit_reconcile_failed", task_id, str(exc)[:300])
-        kept = gitops.retire(cfg, task_id, branch, detail)
+        kept = gitops.retire(cfg, task_id, branch, detail, candidate_sha)
         if kept != "retired":
             with store.write(conn):
                 store.event(conn, worker, "worktree_kept", task_id, kept)

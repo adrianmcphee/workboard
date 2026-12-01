@@ -343,6 +343,8 @@ IDs, separated by whitespace, to the file at `WORKBOARD_LAND_RESULT`. The
 original candidate is available as `WORKBOARD_SOURCE_OID`. Write the result
 only after the push succeeds. Workboard checks the source ID and confirms the
 reported commit is on freshly fetched main before marking the task done.
+Workboard retains a task worktree or branch that has advanced beyond both
+commit IDs.
 
 ## Builds and sign-off
 
