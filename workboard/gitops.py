@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import tempfile
 from typing import Iterator
 
 from . import compile_queue
@@ -96,6 +97,36 @@ def land_lock(cfg: Config, blocking: bool = True) -> Iterator[bool]:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+def delegated_land(cfg: Config, worktree: Path, log: Path, env: dict[str, str]) -> tuple[bool, str]:
+    with land_lock(cfg), tempfile.TemporaryDirectory(prefix="workboard-land-") as directory:
+        source = head(worktree)
+        receipt = Path(directory) / "result"
+        command_env = {
+            **os.environ, **compile_queue.env(cfg), **env,
+            "WORKBOARD_SOURCE_OID": source,
+            "WORKBOARD_LAND_RESULT": str(receipt),
+        }
+        with open(log, "ab") as fh:
+            result = subprocess.run(cfg.land_command, shell=True, cwd=worktree, stdout=fh,
+                                    stderr=subprocess.STDOUT, env=command_env, check=False)
+        if result.returncode:
+            return False, f"land command exited {result.returncode}"
+        fetch(cfg)
+        if is_landed(cfg, source):
+            return True, source
+        if not receipt.is_file():
+            return False, "land command did not report the replayed commit"
+        fields = receipt.read_text(encoding="ascii").split()
+        if len(fields) != 2 or fields[0] != source:
+            return False, "land command result does not match the candidate"
+        landed = fields[1]
+        if (len(landed) != len(source) or any(char not in "0123456789abcdef" for char in landed)
+                or git(cfg.repo, "cat-file", "-t", landed).stdout.strip() != "commit"
+                or not is_landed(cfg, landed)):
+            return False, "reported landing commit is not on remote main"
+        return True, landed
+
+
 def land(cfg: Config, task_id: str, branch: str, log: Path) -> tuple[bool, str]:
     """Put one reviewed branch on main. Returns (True, landed sha) or (False, reason).
 
@@ -109,14 +140,7 @@ def land(cfg: Config, task_id: str, branch: str, log: Path) -> tuple[bool, str]:
         return False, "worktree has uncommitted changes"
     env = {"WORKBOARD_TASK": task_id, "WORKBOARD_BRANCH": branch}
     if cfg.land_command:
-        with land_lock(cfg):
-            with open(log, "ab") as fh:
-                result = subprocess.run(cfg.land_command, shell=True, cwd=str(worktree), stdout=fh,
-                                        stderr=subprocess.STDOUT, env={**os.environ, **compile_queue.env(cfg), **env}, check=False)
-            if result.returncode:
-                return False, f"land command exited {result.returncode}"
-            fetch(cfg)
-            return True, out(cfg.repo, "rev-parse", cfg.remote_main)
+        return delegated_land(cfg, worktree, log, env)
     for _ in range(PUSH_RETRIES):
         fetch(cfg)
         if has_merges(cfg, worktree):

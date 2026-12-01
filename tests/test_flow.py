@@ -1,6 +1,7 @@
 """End to end: real git, real worker loop, a fake agent CLI."""
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 from workboard import queue
@@ -82,6 +83,57 @@ class AuthorReviewLand(ProjectCase):
 
 
 class Landing(ProjectCase):
+    def test_delegated_landing_records_the_candidate_when_main_advances_again(self) -> None:
+        self.task("delegated")
+        self.sync()
+        self.work("alpha")
+        source = sh(self.cfg.worktree("delegated"), "git", "rev-parse", "HEAD")
+        self.cfg = replace(self.cfg, land_command=(
+            'git push origin HEAD:refs/heads/main && '
+            'later=$(git commit-tree "HEAD^{tree}" -p HEAD -m "unrelated later change") && '
+            'git push origin "$later:refs/heads/main"'
+        ))
+        self.work("beta")
+        row = self.row("delegated")
+        self.assertEqual(row["status"], "DONE")
+        self.assertEqual(row["landed_sha"], source)
+        self.assertNotEqual(sh(self.tmp, "git", "--git-dir", str(self.remote), "rev-parse", "main"), source)
+
+    def test_delegated_landing_accepts_a_bound_replay_result(self) -> None:
+        self.task("replay")
+        self.sync()
+        self.work("alpha")
+        source = sh(self.cfg.worktree("replay"), "git", "rev-parse", "HEAD")
+        sh(self.repo, "git", "commit", "--allow-empty", "-m", "competing change")
+        sh(self.repo, "git", "push", "origin", "main")
+        self.cfg = replace(self.cfg, land_command=(
+            'git fetch origin main && git rebase origin/main && '
+            'git push origin HEAD:refs/heads/main && '
+            'printf "%s %s\\n" "$WORKBOARD_SOURCE_OID" "$(git rev-parse HEAD)" > "$WORKBOARD_LAND_RESULT"'
+        ))
+        self.work("beta")
+        row = self.row("replay")
+        landed = sh(self.tmp, "git", "--git-dir", str(self.remote), "rev-parse", "main")
+        self.assertEqual((row["status"], row["landed_sha"]), ("DONE", landed))
+        self.assertNotEqual(landed, source)
+        self.assertIn("replay.txt", self.remote_files())
+
+    def test_delegated_landing_rejects_an_unbound_result_and_preserves_custody(self) -> None:
+        self.task("unbound")
+        self.sync()
+        self.work("alpha")
+        self.cfg = replace(self.cfg, land_command=(
+            'if test -n "$WORKBOARD_LAND_RESULT"; then '
+            'main=$(git rev-parse origin/main) && '
+            'printf "%s %s\\n" "$main" "$main" > "$WORKBOARD_LAND_RESULT"; fi'
+        ))
+        self.work("beta")
+        row = self.row("unbound")
+        self.assertEqual(row["status"], "NEEDS_TAKEOVER")
+        self.assertIsNone(row["landed_sha"])
+        self.assertTrue(self.cfg.worktree("unbound").is_dir())
+        self.assertNotIn("unbound.txt", self.remote_files())
+
     def test_conflict_with_main_goes_back_with_the_file_named_and_main_untouched(self) -> None:
         self.task("clash", body="FAKE:file=shared.txt")
         self.sync()

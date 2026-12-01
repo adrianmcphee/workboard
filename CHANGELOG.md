@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Custom landing commands record the exact original or replayed candidate even when another push advances main. Commands that replay the candidate report both commit IDs through `WORKBOARD_LAND_RESULT`.
+
 - `workboard run` and `workboard jobs` track foreground commands by session, including work outside a task lease. `move-check` shows jobs with no recorded exit and flags those still running.
 - `workboard message send|inbox|ack` adds a durable local inbox for named sessions.
 

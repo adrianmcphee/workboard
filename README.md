@@ -337,6 +337,13 @@ The landed task's worktree and branch are then removed. A worktree with uncommit
 
 Set `[land] command` to use your own landing script instead. It runs in the task worktree with `WORKBOARD_TASK` and `WORKBOARD_BRANCH` set, under the same lock.
 
+Workboard records the original candidate commit if it is on remote main. A
+script that replays the candidate must write the full source and landed commit
+IDs, separated by whitespace, to the file at `WORKBOARD_LAND_RESULT`. The
+original candidate is available as `WORKBOARD_SOURCE_OID`. Write the result
+only after the push succeeds. Workboard checks the source ID and confirms the
+reported commit is on freshly fetched main before marking the task done.
+
 ## Builds and sign-off
 
 `workboard build` checks out the head of main in its own worktree, runs `[build] command`, and writes a record: the commit range since the last good build, the tasks that landed in it with their author and reviewer, and the tasks that were expected but missed. Run it from cron or launchd at the times in `[build] schedule`:
