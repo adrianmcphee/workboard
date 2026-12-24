@@ -427,7 +427,7 @@ class Team:
             i["idle_minutes"] = int((now - i["updated_at"]) / 60)
         done = [dict(r) for r in self.db.execute(
             "SELECT id, owner, title, evidence FROM items WHERE state='done' AND updated_at>? ORDER BY id", (now - 86400,))]
-        return {"paused": bool(store.get_meta(self.db, "paused")), "items": items, "done_in_the_last_day": done, "rules": [r["text"] for r in self.db.execute("SELECT text FROM rules WHERE active=1 ORDER BY id")]}
+        return {"paused": bool(store.get_meta(self.db, "paused")), "items": items, "done_in_the_last_day": done, "rules": [dict(r) for r in self.db.execute("SELECT id, text FROM rules WHERE active=1 ORDER BY id")]}
 
     def do_start(self, who):
         """What a member reads first in every run: the news, the rules, and what waits on them."""
@@ -455,7 +455,7 @@ class Team:
             """SELECT id, text, asked, about FROM feedback WHERE response IS NULL AND (owner=? OR (owner IS NULL AND
                (asked IS NULL OR asked=? OR at<?)))""", (who, who, now - self.review_s)).fetchall()
         return {"paused": board["paused"], "read_up_to": rows[-1]["id"] if rows else last[0] if last else 0,
-                "rules": board["rules"], "waiting_on_you": {
+                "rules": [r["text"] for r in board["rules"]], "waiting_on_you": {
             f"{self.person}_said": [dict(r) for r in said],
             "check_these_updates": [dict(r) for r in check],
             "objections_to_yours": [dict(r) for r in objected],

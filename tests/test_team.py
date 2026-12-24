@@ -176,6 +176,7 @@ class Feedback(Board):
         rule = self.do("growth", "respond", feedback=said, how="rule", text="Under 50 gardens we give counts only.")["rule"]
         self.assertEqual(self.do("watch", "start")["rules"], ["Under 50 gardens we give counts only."])
         self.assertIn("From now on: Under 50", self.posts()[0])
+        self.assertEqual(self.do("gate", "board")["rules"], [{"id": rule, "text": "Under 50 gardens we give counts only."}])
         self.do("gate", "drop_rule", rule=rule)
         self.assertEqual(self.do("watch", "start")["rules"], [])
 
