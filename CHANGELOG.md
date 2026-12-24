@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `workboard team`: a shared board for a team of agents that does more than write code. A Unix-socket server identifies each member by its operating-system account. Work items have one owner, a next step and a lease; updates to the person are checked by a second member before they are posted; feedback becomes an answer, work, a standing rule or one reasoned disagreement. Limits, a pause and an append-only chained log are built in.
+
 - Custom landing commands record the exact original or replayed candidate even when another push advances main. Commands that replay the candidate report both commit IDs through `WORKBOARD_LAND_RESULT`.
 
 - `workboard run` and `workboard jobs` track foreground commands by session, including work outside a task lease. `move-check` shows jobs with no recorded exit and flags those still running.

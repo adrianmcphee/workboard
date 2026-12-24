@@ -158,6 +158,7 @@ workboard/            the package; the `workboard` command is workboard.cli:main
   audits.py           audits of a build: audit jobs and their leases, findings, triage, fix reconciliation, reports
   interventions.py    the decisions shown to a person, with the command that takes each
   activity.py         foreground job tracking and local session messages
+  team.py             the team board: a Unix-socket server, work items, agreed updates and feedback; own database
   directives.py       scoped operator directives and tracked active compiles
   movecheck.py        `workboard move-check` and `move-archive`: audit and archive local work before moving machines
   control.py          starts, resizes and stops workers; the closed list of dashboard operations
@@ -185,11 +186,12 @@ Keep all of these. A change that needs to break one needs the user's agreement f
 13. **A finding is fixed only by evidence and verified only by a later audit.** `fixed` needs a landed trailer on a commit that touches a regression path; `verified` needs a verify job in a later audit. Only a person turns a proposed `wont-fix` into a decision.
 14. **The audit checkout stays at its commit.** An agent's change to it is saved as a patch in the job's evidence and undone before the job is judged.
 15. **The compile queue only decides when and where a command starts.** The shim checks active directives, waits for a slot (optionally checking out a scratch-index snapshot in the slot's warm directory when `warm = true`), and `exec`s the real tool with the same arguments, so process IDs, signals and exit codes are the tool's own. A logging or database read failure never affects a normal build, and the release watcher holds neither the slot nor the build's pipes.
+16. **The team board trusts the kernel, not the caller.** A member is the account at the other end of the socket (`peer_uid`), never a name in a request. Only the relay records what the person said. Text from outside is stored apart, marked, and withheld from members not allowed to read it. The log is append-only.
 
 ### Making a change
 
 1. Read the module that owns the behaviour (see the layout) and its tests.
-2. Write or change a test first. `tests/test_flow.py` drives the real worker loop end to end, `tests/test_queue.py` covers the state machine, `tests/test_control_room.py` covers usage, prompts, builds, interventions and the dashboard, `tests/test_audit.py` covers audits, `tests/test_compile_queue.py` covers compile slots and warm checkouts, `tests/test_directives.py` covers live directives, build cancellation and review guards, `tests/test_activity.py` covers foreground jobs and session inboxes, and `tests/test_move_check.py` covers `move-check` and `move-archive`. `tests/fake_agent.py` stands in for an agent CLI: it reads the `<!-- workboard role=... -->` header of its prompt and acts on it.
+2. Write or change a test first. `tests/test_flow.py` drives the real worker loop end to end, `tests/test_queue.py` covers the state machine, `tests/test_control_room.py` covers usage, prompts, builds, interventions and the dashboard, `tests/test_audit.py` covers audits, `tests/test_compile_queue.py` covers compile slots and warm checkouts, `tests/test_directives.py` covers live directives, build cancellation and review guards, `tests/test_activity.py` covers foreground jobs and session inboxes, `tests/test_team.py` covers the team board, and `tests/test_move_check.py` covers `move-check` and `move-archive`. `tests/fake_agent.py` stands in for an agent CLI: it reads the `<!-- workboard role=... -->` header of its prompt and acts on it.
 3. Run the suite: `python3 -m unittest discover -s tests -t .` It needs git and no network.
 4. When behaviour or configuration changes, update in the same change: [README.md](README.md), `template.py` for any `workboard.toml` key, this file if a rule or the layout changes, and [CHANGELOG.md](CHANGELOG.md).
 

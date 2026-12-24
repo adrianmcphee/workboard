@@ -10,7 +10,7 @@ import shlex
 from pathlib import Path
 import sys
 
-from . import __version__, activity, audits, builds, compile_queue, config, control, dashboard, directives, interventions, movecheck, queue, store, tasks, template, train, usage, worker
+from . import __version__, activity, audits, builds, compile_queue, config, control, dashboard, directives, interventions, movecheck, queue, store, tasks, team, template, train, usage, worker
 
 
 def _open(args: argparse.Namespace):
@@ -494,6 +494,25 @@ def cmd_message(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_team(args: argparse.Namespace) -> int:
+    if args.verb == "serve":
+        team.serve(Path(args.args[0] if args.args else "team.toml"))
+        return 0
+    if args.verb == "verify-log":
+        settings = team.load_settings(Path(args.args[0] if args.args else "team.toml"))
+        print(f"{team.Team(Path(settings['db']), settings).verify_log()} entries hold")
+        return 0
+    fields: dict[str, object] = {}
+    for pair in args.args:
+        key, equals, value = pair.partition("=")
+        if not equals:
+            raise ValueError(f"write {pair!r} as name=value")
+        whole = key in ("item", "update", "feedback", "post", "rule", "question", "choice", "read_up_to", "after")
+        fields[key] = int(value) if whole else value == "yes" if key == "urgent" else value
+    print(json.dumps(team.request(args.verb.replace("-", "_"), fields, args.socket), indent=2, ensure_ascii=False))
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="workboard", description="A work queue and control room for parallel coding agents.")
     top.add_argument("--version", action="version", version=__version__)
@@ -644,6 +663,11 @@ def parser() -> argparse.ArgumentParser:
     a = asub.add_parser("report", help="write the audit's report and print its numbers")
     a.add_argument("--audit")
     a.add_argument("--json", action="store_true")
+    p = add("team", cmd_team, "a shared board for a team of agents: work, agreed updates and feedback")
+    p.add_argument("--socket", help=f"the board's socket (default: ${team.SOCKET_ENV})")
+    p.add_argument("verb", help="serve, start, finish, board, add, take, note, hand, ask, done, draft, agree, "
+                                "object, revise, withdraw, pick, respond; see the team board section of the README")
+    p.add_argument("args", nargs="*", metavar="name=value")
     p = add("dashboard", cmd_dashboard, "serve the control room page")
     p.add_argument("--host")
     p.add_argument("--port", type=int)

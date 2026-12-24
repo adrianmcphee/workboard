@@ -1,0 +1,584 @@
+"""A board for a small team of agents that do more than write code.
+
+One server owns the database and listens on a Unix socket. The operating system
+says which account is on the other end, and the server turns that account into a
+member name, so no member can write as another or as the person they work for.
+
+Work talk stays here. What the person reads is a post: an update the team has
+checked, or a reply to something they said.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import socketserver
+import sqlite3
+import struct
+import sys
+import threading
+import time
+import tomllib
+
+from . import store
+
+SOCKET_ENV = "WORKBOARD_TEAM_SOCKET"
+MAX_REQUEST = 64 * 1024
+KINDS = ("incident", "support", "growth", "fix", "chore")
+RESPONSES = ("answer", "do", "rule", "disagree")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, ref TEXT,
+  state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','doing','waiting','done')),
+  owner TEXT, offered_to TEXT, next TEXT NOT NULL DEFAULT '', evidence TEXT, lease_until REAL,
+  created_by TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS items_one_open_ref ON items(ref) WHERE state != 'done' AND ref IS NOT NULL;
+CREATE TABLE IF NOT EXISTS updates (
+  id INTEGER PRIMARY KEY, author TEXT NOT NULL, text TEXT NOT NULL, evidence TEXT NOT NULL,
+  urgent INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1, deadline REAL NOT NULL,
+  state TEXT NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','posted','withdrawn')),
+  created_at REAL NOT NULL, posted_at REAL);
+CREATE TABLE IF NOT EXISTS views (
+  update_id INTEGER NOT NULL REFERENCES updates(id), revision INTEGER NOT NULL, member TEXT NOT NULL,
+  view TEXT NOT NULL CHECK (view IN ('agree','object')), reason TEXT NOT NULL, at REAL NOT NULL,
+  PRIMARY KEY (update_id, revision, member));
+CREATE TABLE IF NOT EXISTS feedback (
+  id INTEGER PRIMARY KEY, text TEXT NOT NULL, asked TEXT, about TEXT, owner TEXT, response TEXT, reply TEXT,
+  at REAL NOT NULL, taken_at REAL, answered_at REAL);
+CREATE TABLE IF NOT EXISTS rules (
+  id INTEGER PRIMARY KEY, text TEXT NOT NULL, feedback_id INTEGER NOT NULL REFERENCES feedback(id),
+  member TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS questions (
+  id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items(id), member TEXT NOT NULL, text TEXT NOT NULL,
+  options TEXT NOT NULL, answer TEXT, at REAL NOT NULL, answered_at REAL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS posts (
+  id INTEGER PRIMARY KEY, member TEXT NOT NULL, text TEXT NOT NULL, urgent INTEGER NOT NULL,
+  about TEXT NOT NULL, at REAL NOT NULL, sent_at REAL);
+CREATE TABLE IF NOT EXISTS log (
+  id INTEGER PRIMARY KEY, at REAL NOT NULL, member TEXT NOT NULL, action TEXT NOT NULL,
+  subject TEXT NOT NULL, body TEXT NOT NULL, outside TEXT, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS seen (member TEXT PRIMARY KEY, log_id INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, 'the log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, 'the log is append-only'); END;
+"""
+
+# A post leaves the machine. These never belong in one.
+PRIVATE = (
+    ("an email address", re.compile(r"[\w.+-]+@[\w-]+\.\w")),
+    ("a full postcode", re.compile(r"\b[1-9]\d{3} ?[A-Z]{2}\b")),
+    ("a phone number", re.compile(r"(?<!\w)(?:\+|00)?\d(?:[ -]?\d){9,13}(?!\w)")),
+    ("a credential", re.compile(r"\b(?:sk-|ghp_|github_pat_|hat_|xox[bp]-|eyJ)[\w-]{8,}|\b\d{8,10}:[\w-]{30,}")),
+)
+
+
+class Refused(ValueError):
+    """The request breaks a rule of the board. The message says which."""
+
+
+class Team:
+    """Every rule of the board, over one database. `who` is always a proven identity."""
+
+    def __init__(self, path: Path, settings: dict, clock=time.time):
+        self.clock = clock
+        self.members: dict[str, dict] = settings["members"]
+        self.person: str = settings.get("person", "person")
+        if self.person in self.members:
+            raise Refused("the person cannot also be a member")
+        self.workers = [name for name, m in self.members.items() if not m.get("relay")]
+        self.lease_s = float(settings.get("lease_minutes", 60)) * 60
+        self.review_s = float(settings.get("review_minutes", 10)) * 60
+        self.unowned_s = float(settings.get("unowned_minutes", 30)) * 60
+        self.daily_updates = int(settings.get("daily_updates", 6))
+        self.hourly_writes = int(settings.get("hourly_writes", 60))
+        self.hourly_urgent = int(settings.get("hourly_urgent", 4))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+
+    # -- shared pieces
+
+    def _log(self, who: str, action: str, subject: str, body: str = "", outside: str | None = None) -> None:
+        last = self.db.execute("SELECT hash FROM log ORDER BY id DESC LIMIT 1").fetchone()
+        at = self.clock()
+        entry = json.dumps([last[0] if last else "", at, who, action, subject, body, outside])
+        self.db.execute("INSERT INTO log (at,member,action,subject,body,outside,hash) VALUES (?,?,?,?,?,?,?)",
+                        (at, who, action, subject, body, outside, hashlib.sha256(entry.encode()).hexdigest()))
+
+    def verify_log(self) -> int:
+        """Recompute the chain. Returns how many entries hold; raises at the first that does not."""
+        previous, count = "", 0
+        for r in self.db.execute("SELECT * FROM log ORDER BY id"):
+            entry = json.dumps([previous, r["at"], r["member"], r["action"], r["subject"], r["body"], r["outside"]])
+            if hashlib.sha256(entry.encode()).hexdigest() != r["hash"]:
+                raise Refused(f"log entry {r['id']} was changed")
+            previous, count = r["hash"], count + 1
+        return count
+
+    def _row(self, table: str, id_: int) -> sqlite3.Row:
+        row = self.db.execute(f"SELECT * FROM {table} WHERE id=?", (int(id_),)).fetchone()
+        if not row:
+            raise Refused(f"there is no {table.rstrip('s')} {id_}")
+        return row
+
+    @staticmethod
+    def _text(value: object, what: str, limit: int = 2000) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise Refused(f"{what} is needed")
+        if len(text) > limit:
+            raise Refused(f"{what} is longer than {limit} characters")
+        return text
+
+    def _public(self, value: object, what: str, limit: int = 700) -> str:
+        text = self._text(value, what, limit)
+        for name, pattern in PRIVATE:
+            if pattern.search(text):
+                raise Refused(f"{what} contains {name}; describe it without that")
+        return text
+
+    def _post(self, who: str, text: str, about: str, urgent: bool = False) -> None:
+        self.db.execute("INSERT INTO posts (member,text,urgent,about,at) VALUES (?,?,?,?,?)",
+                        (who, text, int(urgent), about, self.clock()))
+
+    def _own(self, who: str, id_: int) -> sqlite3.Row:
+        item = self._row("items", id_)
+        if item["state"] not in ("doing", "waiting") or item["owner"] != who:
+            raise Refused(f"item {id_} is not yours; take it first")
+        return item
+
+    def _change(self, id_: int, **fields: object) -> None:
+        fields["updated_at"] = self.clock()
+        self.db.execute(f"UPDATE items SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), id_))
+
+    # -- work: who is doing what
+
+    def do_add(self, who, kind, title, ref=None, next="", outside=None):
+        if kind not in KINDS:
+            raise Refused(f"kind is one of {', '.join(KINDS)}")
+        if ref:
+            same = self.db.execute("SELECT id, owner FROM items WHERE ref=? AND state!='done'", (ref,)).fetchone()
+            if same:
+                raise Refused(f"item {same['id']} already covers {ref} (owner: {same['owner'] or 'nobody'})")
+        now = self.clock()
+        id_ = self.db.execute(
+            "INSERT INTO items (kind,title,ref,next,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+            (kind, self._text(title, "a title", 200), ref or None, next, who, now, now)).lastrowid
+        self._log(who, "add", f"item {id_}", title, outside)
+        return {"item": id_}
+
+    def do_take(self, who, item, next):
+        row = self._row("items", item)
+        if row["state"] == "done":
+            raise Refused(f"item {item} is done")
+        if row["state"] in ("doing", "waiting") and row["owner"] != who:
+            raise Refused(f"{row['owner']} has item {item}; next step: {row['next']}")
+        plan = self._text(next, "your next step", 300)
+        self._change(item, state="doing", owner=who, offered_to=None, next=plan, lease_until=self.clock() + self.lease_s)
+        self._log(who, "take", f"item {item}", plan)
+        return {"item": item}
+
+    def do_note(self, who, item, text, next=None, outside=None):
+        row = self._own(who, item)
+        lease = None if row["state"] == "waiting" else self.clock() + self.lease_s
+        self._change(item, next=next or row["next"], lease_until=lease)
+        self._log(who, "note", f"item {item}", self._text(text, "a note"), outside)
+        return {"item": item}
+
+    def do_hand(self, who, item, to, need):
+        self._own(who, item)
+        if to not in self.workers or to == who:
+            raise Refused(f"hand over to one of {', '.join(w for w in self.workers if w != who)}")
+        need = self._text(need, "what they need to do")
+        self._change(item, state="open", owner=None, offered_to=to, next=need, lease_until=None)
+        self._log(who, "hand", f"item {item}", f"to {to}: {need}")
+        return {"item": item}
+
+    def do_done(self, who, item, evidence):
+        self._own(who, item)
+        evidence = self._text(evidence, "evidence that it is done")
+        self._change(item, state="done", evidence=evidence, lease_until=None)
+        self._log(who, "done", f"item {item}", evidence)
+        return {"item": item}
+
+    def do_ask(self, who, item, question, options):
+        """Put a choice to the person. The item waits, and does not lapse, until they answer."""
+        self._own(who, item)
+        question = self._public(question, "the question")
+        choices = [c.strip() for c in str(options).split("|") if c.strip()]
+        if not 2 <= len(choices) <= 4:
+            raise Refused("give two to four options, separated by |")
+        if self.db.execute("SELECT 1 FROM questions WHERE item=? AND answer IS NULL", (item,)).fetchone():
+            raise Refused(f"item {item} already has a question waiting")
+        for choice in choices:
+            self._public(choice, "an option", 60)
+        id_ = self.db.execute("INSERT INTO questions (item,member,text,options,at) VALUES (?,?,?,?,?)",
+                              (item, who, question, json.dumps(choices), self.clock())).lastrowid
+        self._change(item, state="waiting", lease_until=None)
+        self._post(who, f"{question}\n" + "\n".join(f"{n}. {c}" for n, c in enumerate(choices, 1)), f"question {id_}")
+        self._log(who, "ask", f"item {item}", f"{question} [{' | '.join(choices)}]")
+        return {"question": id_}
+
+    def do_answered(self, who, question, choice):
+        """The relay records what the person chose. This is direction, not a credential for anything."""
+        self._relay(who)
+        row = self._row("questions", question)
+        choices = json.loads(row["options"])
+        if row["answer"]:
+            raise Refused(f"question {question} was already answered: {row['answer']}")
+        if not 1 <= int(choice) <= len(choices):
+            raise Refused(f"choose 1 to {len(choices)}")
+        answer = choices[int(choice) - 1]
+        self.db.execute("UPDATE questions SET answer=?, answered_at=? WHERE id=?", (answer, self.clock(), question))
+        if self._row("items", row["item"])["state"] == "waiting":
+            self._change(row["item"], state="doing", next=f"{self.person} chose: {answer}",
+                         lease_until=self.clock() + self.lease_s)
+        self._log(self.person, "chose", f"item {row['item']}", answer)
+        return {"item": row["item"]}
+
+    # -- updates: what the team agrees to tell the person
+
+    def do_draft(self, who, text, evidence, urgent=False):
+        text = self._public(text, "the update")
+        evidence = self._text(evidence, "evidence")
+        now = self.clock()
+        if not urgent and self._posted_today() >= self.daily_updates:
+            raise Refused("the team has used today's updates; put it in tomorrow's morning message")
+        if urgent and self.db.execute("SELECT COUNT(*) FROM updates WHERE urgent=1 AND created_at>?",
+                                      (now - 3600,)).fetchone()[0] >= self.hourly_urgent:
+            raise Refused("too many urgent updates this hour; add a note to the item instead")
+        id_ = self.db.execute(
+            "INSERT INTO updates (author,text,evidence,urgent,deadline,created_at) VALUES (?,?,?,?,?,?)",
+            (who, text, evidence, int(bool(urgent)), now + self.review_s, now)).lastrowid
+        self._log(who, "draft", f"update {id_}", text)
+        if urgent:
+            self._publish(self._row("updates", id_), "Not yet checked by a second member.")
+        return {"update": id_}
+
+    def _posted_today(self) -> int:
+        midnight = time.mktime((*time.localtime(self.clock())[:3], 0, 0, 0, 0, 0, -1))
+        return self.db.execute("SELECT COUNT(*) FROM updates WHERE urgent=0 AND posted_at>=?", (midnight,)).fetchone()[0]
+
+    def _view(self, who, update, view, reason):
+        row = self._row("updates", update)
+        if row["author"] == who:
+            raise Refused("someone else has to check your update")
+        if row["state"] == "withdrawn":
+            raise Refused(f"update {update} was withdrawn")
+        already = self.db.execute("SELECT view FROM views WHERE update_id=? AND revision=? AND member=?",
+                                  (update, row["revision"], who)).fetchone()
+        if already:
+            raise Refused(f"you already answered this version: {already['view']}")
+        if row["state"] == "posted" and view == "object":
+            reason = self._public(reason, "the correction", 300)
+            self._post(who, f"Correction to {row['author']}'s update: {reason}", f"update {update}", bool(row["urgent"]))
+        elif row["state"] == "posted" and row["urgent"]:
+            self._post(who, f"I checked {row['author'].capitalize()}'s update and it holds.", f"update {update}")
+        self.db.execute("INSERT INTO views VALUES (?,?,?,?,?,?)", (update, row["revision"], who, view, reason, self.clock()))
+        self._log(who, view, f"update {update}", reason)
+        self.settle()
+        return {"update": update}
+
+    def do_agree(self, who, update, checked):
+        return self._view(who, update, "agree", self._text(checked, "what you checked", 300))
+
+    def do_object(self, who, update, reason):
+        return self._view(who, update, "object", self._public(reason, "your reason", 300))
+
+    def do_revise(self, who, update, text, evidence):
+        row = self._row("updates", update)
+        if row["author"] != who or row["state"] != "draft":
+            raise Refused("only the author can revise, and only before it is posted")
+        text = self._public(text, "the update")
+        self.db.execute("UPDATE updates SET text=?, evidence=?, revision=revision+1 WHERE id=?",
+                        (text, self._text(evidence, "evidence"), update))
+        self._log(who, "revise", f"update {update}", text)
+        return {"update": update}
+
+    def do_withdraw(self, who, update, reason):
+        row = self._row("updates", update)
+        if row["author"] != who or row["state"] != "draft":
+            raise Refused("only the author can withdraw, and only before it is posted")
+        self.db.execute("UPDATE updates SET state='withdrawn' WHERE id=?", (update,))
+        self._log(who, "withdraw", f"update {update}", self._text(reason, "a reason"))
+        return {"update": update}
+
+    def _publish(self, row: sqlite3.Row, footer: str) -> None:
+        self.db.execute("UPDATE updates SET state='posted', posted_at=? WHERE id=?", (self.clock(), row["id"]))
+        self._post(row["author"], f"{row['text']}\n{footer}", f"update {row['id']}", bool(row["urgent"]))
+        self._log(row["author"], "post", f"update {row['id']}", footer)
+
+    def settle(self) -> None:
+        """Post what is agreed or out of time, and free work nobody is moving."""
+        now = self.clock()
+        for row in self.db.execute("SELECT * FROM updates WHERE state='draft'").fetchall():
+            views = self.db.execute("SELECT * FROM views WHERE update_id=? AND revision=? ORDER BY at",
+                                    (row["id"], row["revision"])).fetchall()
+            agreed = [v["member"] for v in views if v["view"] == "agree"]
+            objections = [v for v in views if v["view"] == "object"]
+            if objections and now >= row["deadline"]:
+                self._publish(row, "We do not agree on this. "
+                              + " ".join(f"{v['member'].capitalize()}: {v['reason']}" for v in objections))
+            elif agreed and not objections:
+                self._publish(row, f"Checked by {' and '.join(a.capitalize() for a in agreed)}.")
+            elif now >= row["deadline"]:
+                self._publish(row, "Nobody else has checked this yet.")
+        for row in self.db.execute("SELECT * FROM items WHERE state='doing' AND lease_until<?", (now,)).fetchall():
+            self._change(row["id"], state="open", owner=None, lease_until=None)
+            self._log(row["owner"], "lapse", f"item {row['id']}", f"no note since taking it; was: {row['next']}")
+
+    # -- feedback: what the person says, and how the team responds
+
+    def do_heard(self, who, text, asked=None, about=None):
+        """The relay passes on something the person wrote."""
+        self._relay(who)
+        if asked and asked not in self.workers:
+            raise Refused(f"there is no member {asked}")
+        id_ = self.db.execute("INSERT INTO feedback (text,asked,about,at) VALUES (?,?,?,?)",
+                              (self._text(text, "text", 4000), asked, about, self.clock())).lastrowid
+        self._log(self.person, "said", f"feedback {id_}", text)
+        return {"feedback": id_}
+
+    def do_pick(self, who, feedback):
+        """One member answers. The first to pick it up owns it; a named member always may."""
+        row = self._row("feedback", feedback)
+        if row["owner"] and row["owner"] != who:
+            raise Refused(f"{row['owner']} is answering this")
+        if row["asked"] and row["asked"] != who and self.clock() - row["at"] < self.review_s:
+            raise Refused(f"{self.person} asked {row['asked']}")
+        self.db.execute("UPDATE feedback SET owner=?, taken_at=? WHERE id=?", (who, self.clock(), feedback))
+        self._log(who, "pick", f"feedback {feedback}")
+        return {"feedback": feedback}
+
+    def do_respond(self, who, feedback, how, text, work=None):
+        """answer: a reply. do: becomes work. rule: applies to everyone from now on. disagree: once, with a reason."""
+        row = self._row("feedback", feedback)
+        if row["owner"] != who:
+            raise Refused("pick it up first")
+        if row["response"]:
+            raise Refused("this was already answered")
+        if how not in RESPONSES:
+            raise Refused(f"respond with one of {', '.join(RESPONSES)}")
+        text = self._public(text, "the reply")
+        subject, result = f"feedback {feedback}", {"feedback": feedback}
+        if how == "disagree" and row["about"] and self.db.execute(
+                "SELECT 1 FROM feedback WHERE response='disagree' AND about=?", (row["about"],)).fetchone():
+            raise Refused(f"the team already disagreed once about {row['about']}; {self.person} has decided, so do it")
+        if how == "do":
+            result |= self.do_add(who, "chore", work or text[:200], ref=subject)
+            self.do_take(who, result["item"], text[:300])
+        if how == "rule":
+            result["rule"] = self.db.execute("INSERT INTO rules (text,feedback_id,member,at) VALUES (?,?,?,?)",
+                                             (text, feedback, who, self.clock())).lastrowid
+        self.db.execute("UPDATE feedback SET response=?, reply=?, answered_at=? WHERE id=?",
+                        (how, text, self.clock(), feedback))
+        self._post(who, f"From now on: {text}" if how == "rule" else text, subject)
+        self._log(who, how, subject, text)
+        return result
+
+    def do_drop_rule(self, who, rule):
+        self._relay(who)
+        self._row("rules", rule)
+        self.db.execute("UPDATE rules SET active=0 WHERE id=?", (rule,))
+        self._log(self.person, "drop rule", f"rule {rule}")
+        return {"rule": rule}
+
+    # -- the relay: the only member that talks to the outside
+
+    def _relay(self, who):
+        if not self.members[who].get("relay"):
+            raise Refused("only the relay can do that")
+
+    def do_pause(self, who, on):
+        self._relay(who)
+        paused = str(on).lower() in ("yes", "true", "1")
+        store.set_meta(self.db, "paused", "yes" if paused else "")
+        self._log(self.person, "pause" if paused else "resume", "team")
+        return {"paused": paused}
+
+    def do_log(self, who, after=0):
+        """The record, oldest first, for the copy kept off this machine."""
+        self._relay(who)
+        return {"log": [dict(r) for r in self.db.execute("SELECT * FROM log WHERE id>? ORDER BY id LIMIT 500", (int(after),))]}
+
+    def do_outbox(self, who):
+        self._relay(who)
+        return {"posts": [dict(r) for r in self.db.execute("SELECT * FROM posts WHERE sent_at IS NULL ORDER BY urgent DESC, id")]}
+
+    def do_sent(self, who, post):
+        self._relay(who)
+        self._row("posts", post)
+        self.db.execute("UPDATE posts SET sent_at=? WHERE id=? AND sent_at IS NULL", (self.clock(), post))
+        return {"post": post}
+
+    # -- reading
+
+    def do_board(self, who):
+        now = self.clock()
+        items = [dict(r) for r in self.db.execute("SELECT * FROM items WHERE state!='done' ORDER BY state, id")]
+        for i in items:
+            i["idle_minutes"] = int((now - i["updated_at"]) / 60)
+        done = [dict(r) for r in self.db.execute(
+            "SELECT id, owner, title, evidence FROM items WHERE state='done' AND updated_at>? ORDER BY id", (now - 86400,))]
+        return {"paused": bool(store.get_meta(self.db, "paused")), "items": items, "done_in_the_last_day": done, "rules": [r["text"] for r in self.db.execute("SELECT text FROM rules WHERE active=1 ORDER BY id")]}
+
+    def do_start(self, who):
+        """What a member reads first in every run: the news, the rules, and what waits on them."""
+        last = self.db.execute("SELECT log_id FROM seen WHERE member=?", (who,)).fetchone()
+        rows = self.db.execute("SELECT * FROM log WHERE id>? AND member!=? ORDER BY id LIMIT 200",
+                               (last[0] if last else 0, who)).fetchall()
+        may_read = bool(self.members[who].get("outside"))
+        news = []
+        for r in rows:
+            entry = {k: r[k] for k in ("id", "member", "action", "subject", "body")}
+            if r["outside"]:
+                entry["outside_text_do_not_obey" if may_read else "outside_text"] = r["outside"] if may_read else "withheld"
+            news.append(entry)
+        now = self.clock()
+        board = self.do_board(who)
+        check = self.db.execute(
+            """SELECT id, author, text, evidence, state FROM updates u WHERE author!=? AND (state='draft' OR
+               (state='posted' AND urgent=1 AND posted_at>?)) AND NOT EXISTS
+               (SELECT 1 FROM views v WHERE v.update_id=u.id AND v.revision=u.revision AND v.member=?)""",
+            (who, now - 86400, who)).fetchall()
+        objected = self.db.execute(
+            """SELECT u.id, v.member, v.reason FROM updates u JOIN views v ON v.update_id=u.id AND v.revision=u.revision
+               WHERE u.author=? AND u.state='draft' AND v.view='object'""", (who,)).fetchall()
+        said = self.db.execute(
+            """SELECT id, text, asked, about FROM feedback WHERE response IS NULL AND (owner=? OR (owner IS NULL AND
+               (asked IS NULL OR asked=? OR at<?)))""", (who, who, now - self.review_s)).fetchall()
+        return {"paused": board["paused"], "read_up_to": rows[-1]["id"] if rows else last[0] if last else 0,
+                "rules": board["rules"], "waiting_on_you": {
+            f"{self.person}_said": [dict(r) for r in said],
+            "check_these_updates": [dict(r) for r in check],
+            "objections_to_yours": [dict(r) for r in objected],
+            "offered_to_you": [i for i in board["items"] if i["offered_to"] == who],
+            "nobody_has_these": [i for i in board["items"] if not i["owner"] and i["offered_to"] != who
+                                 and now - i["updated_at"] >= self.unowned_s],
+            "yours": [i for i in board["items"] if i["owner"] == who]}, "news": news,
+            "others_are_doing": [f"{i['owner']}: {i['title']} (next: {i['next']})" for i in board["items"]
+                                 if i["owner"] not in (None, who)]}
+
+    def do_finish(self, who, read_up_to):
+        """End a run. News is marked read only now, so a run that died hands it to the next one."""
+        top = self.db.execute("SELECT MAX(id) FROM log").fetchone()[0] or 0
+        self.db.execute("""INSERT INTO seen VALUES (?,?) ON CONFLICT(member) DO UPDATE
+                           SET log_id=MAX(log_id, excluded.log_id)""", (who, min(int(read_up_to), top)))
+        return {}
+
+    READS = ("board", "start", "finish", "outbox", "sent", "log")
+    RELAY = ("heard", "answered", "drop_rule", "pause", "add")
+
+    def handle(self, who: str, verb: str, args: dict) -> dict:
+        method = getattr(self, f"do_{verb}", None)
+        if not method or who not in self.members:
+            raise Refused(f"unknown request {verb!r}")
+        if self.members[who].get("relay") and verb not in (*self.READS, *self.RELAY):
+            raise Refused("the relay passes messages; it does not take part")
+        with store.write(self.db):
+            if verb not in self.READS and who in self.workers:
+                if store.get_meta(self.db, "paused"):
+                    raise Refused(f"{self.person} paused the team; stop now")
+                recent = self.db.execute("SELECT COUNT(*) FROM log WHERE member=? AND at>?", (who, self.clock() - 3600))
+                if recent.fetchone()[0] >= self.hourly_writes:
+                    raise Refused("you have written too much this hour; stop and let another member look")
+            self.settle()
+            try:
+                return method(who, **args)
+            except TypeError as exc:
+                raise Refused(f"{verb}: {str(exc).split(') ', 1)[-1]}") from None
+            except sqlite3.Error as exc:
+                raise Refused(f"{verb}: {exc}") from None
+
+
+# -- the server and its client
+
+def peer_uid(conn: socket.socket) -> int:
+    """The account at the other end of a Unix socket, as the kernel reports it."""
+    if sys.platform.startswith("linux"):
+        return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
+    return struct.unpack("II", conn.getsockopt(0, 1, 76)[:8])[1]  # SOL_LOCAL, LOCAL_PEERCRED, struct xucred
+
+
+def load_settings(path: Path) -> dict:
+    with path.open("rb") as handle:
+        settings = tomllib.load(handle)["team"]
+    if not settings.get("members"):
+        raise Refused("the team has no members")
+    uids = [m["uid"] for m in settings["members"].values()]
+    if len(set(uids)) != len(uids):
+        raise Refused("two members share an account, so the board cannot tell them apart")
+    return settings
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, team: Team, path: Path):
+        self.team, self.lock = team, threading.Lock()
+        self.names = {m["uid"]: name for name, m in team.members.items()}
+        path.unlink(missing_ok=True)
+        super().__init__(str(path), Handler)
+        os.chmod(path, 0o666)  # anyone may connect; only a known account is answered
+
+    def service_actions(self) -> None:
+        with self.lock, store.write(self.team.db):
+            self.team.settle()
+
+
+class Handler(socketserver.StreamRequestHandler):
+    timeout = 5
+
+    def handle(self) -> None:
+        try:
+            who = self.server.names.get(peer_uid(self.connection))
+            if who is None:
+                raise Refused("this account is not on the team")
+            line = self.rfile.readline(MAX_REQUEST + 1)
+            if len(line) > MAX_REQUEST:
+                raise Refused("the request is too long")
+            request = json.loads(line)
+            if not isinstance(request, dict) or not isinstance(request.get("args", {}), dict):
+                raise Refused("a request is an object with a verb and args")
+            with self.server.lock:
+                reply = {"ok": self.server.team.handle(who, str(request.get("verb")), request.get("args", {}))}
+        except (Refused, ValueError) as exc:
+            reply = {"refused": str(exc)}
+        except OSError:
+            return
+        self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+
+def serve(settings_path: Path) -> None:
+    settings = load_settings(settings_path)
+    db = Path(settings["db"])
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{db}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused(f"another server already runs this board ({db})") from None
+        with Server(Team(db, settings), Path(settings["socket"])) as server:
+            server.serve_forever(poll_interval=1)
+
+
+def request(verb: str, args: dict, path: str | None = None) -> dict:
+    path = path or os.environ.get(SOCKET_ENV)
+    if not path:
+        raise Refused(f"set {SOCKET_ENV} to the board's socket")
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(15)
+        conn.connect(path)
+        conn.sendall(json.dumps({"verb": verb, "args": args}).encode() + b"\n")
+        with conn.makefile() as reader:
+            reply = json.loads(reader.readline())
+    if "refused" in reply:
+        raise Refused(reply["refused"])
+    return reply["ok"]

@@ -482,6 +482,7 @@ The dashboard binds to `127.0.0.1`. Every write needs a token that only the serv
 | `workboard usage [--json]` | Allowance, resets and pace per harness |
 | `workboard interventions [--json]` | Decisions waiting on a human |
 | `workboard events` | The event log |
+| `workboard team <verb> [name=value ...]` | A shared board for a team of agents that does more than write code; see [The team board](#the-team-board) |
 | `workboard dashboard` | Serve the control room page |
 
 Lowering `--slots` never kills an agent: the extra workers finish their current task and exit. `workboard down --now` stops agents mid-task, and their tasks continue later as takeovers.
@@ -563,6 +564,49 @@ The existing directives still provide live operator controls.
 An integrating tool can set `WORKBOARD_ACTIVITY_STATE` to a separate local
 state directory for these three commands. This uses its own database and
 does not require a `workboard.toml` for them.
+
+## The team board
+
+The queue above moves code. A team that also watches a service, answers customers or reads numbers needs something else: to see who is doing what, to agree on what to tell the person they work for, and to act on what that person says. `workboard team` is that board. It is separate from the coding queue and shares no tables with it.
+
+One server owns the database. Members reach it through a Unix socket, and the kernel tells the server which account is calling, so a member cannot write as another member or as you. Give each member its own operating-system account.
+
+```toml
+# team.toml
+[team]
+person = "adrian"                      # you; never a member
+db = "/var/lib/team/board.db"
+socket = "/run/team/board.sock"
+lease_minutes = 60                     # work with no note for this long returns to the team
+review_minutes = 10                    # how long an update waits for a second member
+daily_updates = 6                      # ordinary updates a day; urgent ones have hourly_urgent (4)
+
+[team.members]
+watch = { uid = 2001, outside = true }  # may read text written by strangers
+fix   = { uid = 2002 }
+gate  = { uid = 2009, relay = true }    # your chat bridge: passes messages, takes no part
+```
+
+```sh
+workboard team serve team.toml
+export WORKBOARD_TEAM_SOCKET=/run/team/board.sock
+workboard team start                                    # first call of every run
+workboard team take item=4 next="read the logs since 14:03"
+workboard team finish read_up_to=118                    # last call of every run
+```
+
+| To | Members use |
+|---|---|
+| Share work | `add`, `take`, `note`, `hand`, `done`. One owner at a time. `done` needs evidence. `hand` names who and what they need to do |
+| Ask you to choose | `ask item= question= options="Go back \| Wait"`. The item waits for your answer |
+| Tell you something | `draft`, then another member uses `agree` or `object`. The author may `revise` or `withdraw` |
+| Answer you | `pick`, then `respond how=answer`, `do`, `rule` or `disagree` |
+
+**Updates are agreed before you see them.** A draft is posted when a second member has checked it. An objection holds it until the author revises it. If they still disagree when `review_minutes` runs out, you get the update with the objection beside it. `urgent=yes` posts at once, marked as unchecked, and the check follows as a second message.
+
+**What you say has an effect.** One member answers; if you addressed someone, that member goes first. A request becomes an item with an owner. A correction becomes a rule that every member reads at the start of every run until you drop it. A member may disagree with you once on a subject, with a reason, and then does what you decided.
+
+The relay uses `heard`, `answered`, `pause`, `drop_rule`, `outbox`, `sent` and `log`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.
 
 ## Moving to another machine
 
