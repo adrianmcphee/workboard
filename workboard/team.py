@@ -33,7 +33,7 @@ RESPONSES = ("answer", "do", "rule", "disagree")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
-  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, ref TEXT,
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', ref TEXT,
   state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','doing','waiting','done')),
   owner TEXT, offered_to TEXT, next TEXT NOT NULL DEFAULT '', evidence TEXT, lease_until REAL,
   created_by TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
@@ -160,7 +160,7 @@ class Team:
 
     # -- work: who is doing what
 
-    def do_add(self, who, kind, title, ref=None, next="", outside=None):
+    def do_add(self, who, kind, title, details="", ref=None, next="", outside=None):
         if kind not in KINDS:
             raise Refused(f"kind is one of {', '.join(KINDS)}")
         if ref:
@@ -169,9 +169,9 @@ class Team:
                 raise Refused(f"item {same['id']} already covers {ref} (owner: {same['owner'] or 'nobody'})")
         now = self.clock()
         id_ = self.db.execute(
-            "INSERT INTO items (kind,title,ref,next,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
-            (kind, self._text(title, "a title", 200), ref or None, next, who, now, now)).lastrowid
-        self._log(who, "add", f"item {id_}", title, outside)
+            "INSERT INTO items (kind,title,details,ref,next,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (kind, self._text(title, "a title", 200), str(details)[:4000], ref or None, next, who, now, now)).lastrowid
+        self._log(who, "add", f"item {id_}", f"{title}\n{details}".strip(), outside)
         return {"item": id_}
 
     def do_take(self, who, item, next):

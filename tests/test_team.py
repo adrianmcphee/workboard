@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 
-from workboard import team
+from workboard import cli, team
 from workboard.team import Refused
 
 
@@ -44,6 +44,15 @@ class Work(Board):
         self.do("watch", "add", kind="incident", title="Down", ref="case tuin-1")
         with self.assertRaisesRegex(Refused, "item 1 already covers case tuin-1"):
             self.do("growth", "add", kind="incident", title="Site down", ref="case tuin-1")
+
+    def test_details_travel_with_the_item(self) -> None:
+        self.do("watch", "add", kind="growth", title="Numbers", details="14 saved, 21 the day before")
+        self.assertEqual(self.do("growth", "board")["items"][0]["details"], "14 saved, 21 the day before")
+        self.assertIn("21 the day before", self.do("growth", "start")["news"][0]["body"])
+
+    def test_a_question_mark_equals_and_newline_survive_the_command_line(self) -> None:
+        self.assertEqual(cli.team_fields(["question=Is a=b?\nTell me", "item=3", "options=A | B"]),
+                         {"question": "Is a=b?\nTell me", "item": 3, "options": "A | B"})
 
     def test_silent_work_returns_to_the_team(self) -> None:
         item = self.do("watch", "add", kind="chore", title="x")["item"]

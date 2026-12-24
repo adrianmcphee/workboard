@@ -494,6 +494,18 @@ def cmd_message(args: argparse.Namespace) -> int:
     return 0
 
 
+def team_fields(pairs: list[str]) -> dict[str, object]:
+    """Turn name=value words into the fields of a request."""
+    fields: dict[str, object] = {}
+    for pair in pairs:
+        key, equals, value = pair.partition("=")
+        if not equals:
+            raise ValueError(f"write {pair!r} as name=value")
+        whole = key in ("item", "update", "feedback", "post", "rule", "question", "choice", "read_up_to", "after")
+        fields[key] = int(value) if whole and value.isdigit() else value == "yes" if key == "urgent" else value
+    return fields
+
+
 def cmd_team(args: argparse.Namespace) -> int:
     if args.verb == "serve":
         team.serve(Path(args.args[0] if args.args else "team.toml"))
@@ -502,14 +514,8 @@ def cmd_team(args: argparse.Namespace) -> int:
         settings = team.load_settings(Path(args.args[0] if args.args else "team.toml"))
         print(f"{team.Team(Path(settings['db']), settings).verify_log()} entries hold")
         return 0
-    fields: dict[str, object] = {}
-    for pair in args.args:
-        key, equals, value = pair.partition("=")
-        if not equals:
-            raise ValueError(f"write {pair!r} as name=value")
-        whole = key in ("item", "update", "feedback", "post", "rule", "question", "choice", "read_up_to", "after")
-        fields[key] = int(value) if whole else value == "yes" if key == "urgent" else value
-    print(json.dumps(team.request(args.verb.replace("-", "_"), fields, args.socket), indent=2, ensure_ascii=False))
+    reply = team.request(args.verb.replace("-", "_"), team_fields(args.args), args.socket)
+    print(json.dumps(reply, indent=2, ensure_ascii=False))
     return 0
 
 
