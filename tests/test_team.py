@@ -91,6 +91,19 @@ class Work(Board):
         with self.assertRaisesRegex(Refused, "already answered"):
             self.do("gate", "answered", question=1, choice=2)
 
+    def test_the_person_is_not_asked_the_same_thing_twice(self) -> None:
+        for who in ("watch", "growth", "fix"):
+            self.do(who, "add", kind="chore", title=who)
+        for n, who in enumerate(("watch", "growth", "fix"), 1):
+            self.do(who, "take", item=n, next="ask")
+        self.do("watch", "ask", item=1, question="Go back or wait?", options="Back | Wait")
+        with self.assertRaisesRegex(Refused, "question 1 from watch: Go back or wait"):
+            self.do("growth", "ask", item=2, question="Roll back?", options="Yes | No")
+        self.do("growth", "ask", item=2, question="Which area first?", options="A | B", different="about areas")
+        self.team.open_questions = 2
+        with self.assertRaisesRegex(Refused, "2 questions waiting"):
+            self.do("fix", "ask", item=3, question="More?", options="A | B", different="other")
+
     def test_news_is_kept_until_a_run_finishes(self) -> None:
         self.do("watch", "add", kind="chore", title="x")
         first = self.do("fix", "start")
@@ -188,6 +201,17 @@ class Feedback(Board):
         self.assertEqual(self.do("gate", "board")["rules"], [{"id": rule, "text": "Under 50 gardens we give counts only."}])
         self.do("gate", "drop_rule", rule=rule)
         self.assertEqual(self.do("watch", "start")["rules"], [])
+
+    def test_an_answer_can_carry_a_rule(self) -> None:
+        said = self.do("gate", "heard", text="no percentages please. what is the one thing?")["feedback"]
+        self.do("growth", "pick", feedback=said)
+        self.do("growth", "respond", feedback=said, how="answer", text="The store button is hidden.", rule="No percentages.")
+        self.assertEqual(self.posts(), ["growth: The store button is hidden.\nFrom now on: No percentages."])
+        self.assertEqual(self.do("fix", "start")["rules"], ["No percentages."])
+
+    def test_long_messages_are_sent_back(self) -> None:
+        with self.assertRaisesRegex(Refused, "longer than 400"):
+            self.do("growth", "draft", text="word " * 90, evidence="x")
 
     def test_the_team_may_push_back_once(self) -> None:
         for expected in (None, "has decided, so do it"):

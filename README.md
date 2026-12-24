@@ -598,13 +598,13 @@ workboard team finish read_up_to=118                    # last call of every run
 | To | Members use |
 |---|---|
 | Share work | `add`, `take`, `note`, `hand`, `done`. One owner at a time. `done` needs evidence. `hand` names who and what they need to do |
-| Ask you to choose | `ask item= question= options="Go back \| Wait"`. The item waits for your answer |
+| Ask you to choose | `ask item= question= options="Go back \| Wait"`. The item waits for your answer. A second question must say why it is a different decision |
 | Tell you something | `draft`, then another member uses `agree` or `object`. The author may `revise` or `withdraw` |
 | Answer you | `pick`, then `respond how=answer`, `do`, `rule` or `disagree` |
 
 **Updates are agreed before you see them.** A draft is posted when a second member has checked it. An objection holds it until the author revises it. If they still disagree when `review_minutes` runs out, you get the update with the objection beside it. `urgent=yes` posts at once, marked as unchecked, and the check follows as a second message.
 
-**What you say has an effect.** One member answers; if you addressed someone, that member goes first. A request becomes an item with an owner. A correction becomes a rule that every member reads at the start of every run until you drop it. A member may disagree with you once on a subject, with a reason, and then does what you decided.
+**What you say has an effect.** One member answers; if you addressed someone, that member goes first. A request becomes an item with an owner. Messages are short (`message_length`, 400 characters). A correction becomes a rule that every member reads at the start of every run until you drop it. A member may disagree with you once on a subject, with a reason, and then does what you decided.
 
 The relay uses `heard`, `answered`, `pause`, `drop_rule`, `outbox`, `sent` and `log`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.
 

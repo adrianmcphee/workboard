@@ -91,6 +91,8 @@ class Team:
         if self.person in self.members:
             raise Refused("the person cannot also be a member")
         self.workers = [name for name, m in self.members.items() if not m.get("relay")]
+        self.length = int(settings.get("message_length", 400))
+        self.open_questions = int(settings.get("open_questions", 3))
         self.lease_s = float(settings.get("lease_minutes", 60)) * 60
         self.review_s = float(settings.get("review_minutes", 10)) * 60
         self.unowned_s = float(settings.get("unowned_minutes", 30)) * 60
@@ -137,7 +139,7 @@ class Team:
             raise Refused(f"{what} is longer than {limit} characters")
         return text
 
-    def _public(self, value: object, what: str, limit: int = 700) -> str:
+    def _public(self, value: object, what: str, limit: int) -> str:
         text = self._text(value, what, limit)
         for name, pattern in PRIVATE:
             if pattern.search(text):
@@ -208,10 +210,17 @@ class Team:
         self._log(who, "done", f"item {item}", evidence)
         return {"item": item}
 
-    def do_ask(self, who, item, question, options):
+    def do_ask(self, who, item, question, options, different=None):
         """Put a choice to the person. The item waits, and does not lapse, until they answer."""
         self._own(who, item)
-        question = self._public(question, "the question")
+        question = self._public(question, "the question", self.length)
+        waiting = self.db.execute("SELECT * FROM questions WHERE answer IS NULL ORDER BY id").fetchall()
+        if len(waiting) >= self.open_questions:
+            raise Refused(f"{self.person} already has {len(waiting)} questions waiting; ask when one is answered")
+        if waiting and not different:
+            raise Refused(f"{self.person} already has: " + " / ".join(f"question {q['id']} from {q['member']}: {q['text']}" for q in waiting)
+                          + " If yours is about the same decision, add a note to your item and wait for that answer. "
+                            "If not, say why with different=\"...\"")
         choices = [c.strip() for c in str(options).split("|") if c.strip()]
         if not 2 <= len(choices) <= 4:
             raise Refused("give two to four options, separated by |")
@@ -246,7 +255,7 @@ class Team:
     # -- updates: what the team agrees to tell the person
 
     def do_draft(self, who, text, evidence, urgent=False):
-        text = self._public(text, "the update")
+        text = self._public(text, "the update", self.length)
         evidence = self._text(evidence, "evidence")
         now = self.clock()
         if not urgent and self._posted_today() >= self.daily_updates:
@@ -296,7 +305,7 @@ class Team:
         row = self._row("updates", update)
         if row["author"] != who or row["state"] != "draft":
             raise Refused("only the author can revise, and only before it is posted")
-        text = self._public(text, "the update")
+        text = self._public(text, "the update", self.length)
         self.db.execute("UPDATE updates SET text=?, evidence=?, revision=revision+1 WHERE id=?",
                         (text, self._text(evidence, "evidence"), update))
         self._log(who, "revise", f"update {update}", text)
@@ -357,8 +366,10 @@ class Team:
         self._log(who, "pick", f"feedback {feedback}")
         return {"feedback": feedback}
 
-    def do_respond(self, who, feedback, how, text, work=None):
-        """answer: a reply. do: becomes work. rule: applies to everyone from now on. disagree: once, with a reason."""
+    def do_respond(self, who, feedback, how, text, work=None, rule=None):
+        """answer: a reply. do: becomes work. rule: applies to everyone from now on. disagree: once, with a reason.
+
+        `rule` adds a lasting rule next to an answer or a task, when the person said both at once."""
         row = self._row("feedback", feedback)
         if row["owner"] != who:
             raise Refused("pick it up first")
@@ -366,7 +377,10 @@ class Team:
             raise Refused("this was already answered")
         if how not in RESPONSES:
             raise Refused(f"respond with one of {', '.join(RESPONSES)}")
-        text = self._public(text, "the reply")
+        text = self._public(text, "the reply", self.length)
+        if rule and how in ("rule", "disagree"):
+            raise Refused(f"rule= goes with how=answer or how=do, not with how={how}")
+        lasting = text if how == "rule" else self._public(rule, "the rule", 200) if rule else None
         subject, result = f"feedback {feedback}", {"feedback": feedback}
         if how == "disagree" and row["about"] and self.db.execute(
                 "SELECT 1 FROM feedback WHERE response='disagree' AND about=?", (row["about"],)).fetchone():
@@ -374,13 +388,14 @@ class Team:
         if how == "do":
             result |= self.do_add(who, "chore", work or text[:200], ref=subject)
             self.do_take(who, result["item"], text[:300])
-        if how == "rule":
+        if lasting:
             result["rule"] = self.db.execute("INSERT INTO rules (text,feedback_id,member,at) VALUES (?,?,?,?)",
-                                             (text, feedback, who, self.clock())).lastrowid
+                                             (lasting, feedback, who, self.clock())).lastrowid
         self.db.execute("UPDATE feedback SET response=?, reply=?, answered_at=? WHERE id=?",
                         (how, text, self.clock(), feedback))
-        self._post(who, f"From now on: {text}" if how == "rule" else text, subject)
-        self._log(who, how, subject, text)
+        post = f"From now on: {text}" if how == "rule" else f"{text}\nFrom now on: {rule}" if rule else text
+        self._post(who, post, subject)
+        self._log(who, how, subject, post)
         return result
 
     def do_drop_rule(self, who, rule):
