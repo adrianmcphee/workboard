@@ -162,17 +162,19 @@ class Team:
 
     # -- work: who is doing what
 
-    def do_add(self, who, kind, title, details="", ref=None, next="", outside=None):
+    def do_add(self, who, kind, title, details="", ref=None, next="", outside=None, to=None):
         if kind not in KINDS:
             raise Refused(f"kind is one of {', '.join(KINDS)}")
+        if to and to not in self.workers:
+            raise Refused(f"offer it to one of {', '.join(self.workers)}")
         if ref:
             same = self.db.execute("SELECT id, owner FROM items WHERE ref=? AND state!='done'", (ref,)).fetchone()
             if same:
                 raise Refused(f"item {same['id']} already covers {ref} (owner: {same['owner'] or 'nobody'})")
         now = self.clock()
         id_ = self.db.execute(
-            "INSERT INTO items (kind,title,details,ref,next,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-            (kind, self._text(title, "a title", 200), str(details)[:4000], ref or None, next, who, now, now)).lastrowid
+            "INSERT INTO items (kind,title,details,ref,next,offered_to,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (kind, self._text(title, "a title", 200), str(details)[:4000], ref or None, next, to or None, who, now, now)).lastrowid
         self._log(who, "add", f"item {id_}", f"{title}\n{details}".strip(), outside)
         return {"item": id_}
 
