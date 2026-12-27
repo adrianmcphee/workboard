@@ -14,7 +14,8 @@ who fixed it confirms that it is gone. A member whose settings say
 
 A connector is an account that carries facts between the board and a record
 kept elsewhere. It adds items, adds news to them, closes one when its record was
-closed outside, and reads what members did with them. It takes no part in the work.
+closed outside, and reads what members did with them. It takes no part in the
+work, and it never closes a finding: for a finding the closure is only news.
 """
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ PREFIX = re.compile(r"[a-z][a-z0-9]{0,15}")  # what a connector's refs start wit
 MAX_REF = 200
 COVERED = "already covers"        # in the refusal of a second open item for one ref; a connector reads it
 CLOSED_BEFORE = "was closed before"  # in the refusal of a record a connector raises again without saying it came back
+KEPT = "Its record was closed outside; the finding keeps its checks."  # the news when a connector reports such a closure
 # What an open finding waits for at each step, said to a member who tried something else.
 WAITS = {"check": "has not been checked yet; validate or refute it first",
          "fix": "is validated and waits for a fix; take it, build from the spec, then use done",
@@ -417,11 +419,8 @@ class Team:
         return {"item": item}
 
     @staticmethod
-    def _words(facts: sqlite3.Row, outside: str | None = None) -> str:
-        """A finding's step, in plain words. `outside` names the connector that closed it before its checks were done."""
-        if outside:
-            return f"finding, closed outside ({outside}) before it was " + (
-                "confirmed" if facts["fixed_by"] else "fixed" if facts["validated_by"] else "checked")
+    def _words(facts: sqlite3.Row) -> str:
+        """A finding's step, in plain words."""
         if facts["refuted_by"]:
             return f"finding, refuted by {facts['refuted_by']}"
         if facts["confirmed_by"]:
@@ -433,15 +432,17 @@ class Team:
         return f"finding, waiting for a check by someone other than {facts['finder']}"
 
     def _show_steps(self, rows: list[dict], key: str = "id") -> None:
-        """Give each row about an item its step in words: a finding's facts and step, and who closed an item outside."""
+        """Give each row about an item its step in words: a finding's facts and step, and who closed an item outside.
+
+        A connector closes no finding. One that an earlier version of the board closed that way reads as closed outside."""
         for row in rows:
             closed = self.db.execute("SELECT connector FROM closed_outside WHERE item=?", (row[key],)).fetchone()
             facts = self.db.execute("SELECT * FROM findings WHERE item=?", (row[key],)).fetchone()
+            if facts:
+                row["step"] = self._words(facts)
+                row["finding"] = {k: v for k, v in dict(facts).items() if k != "item"}
             if closed:
                 row["closed_outside"], row["step"] = closed["connector"], f"closed outside ({closed['connector']})"
-            if facts:
-                row["step"] = self._words(facts, closed["connector"] if closed else None)
-                row["finding"] = {k: v for k, v in dict(facts).items() if k != "item"}
 
     def _waits_unseen(self, who: str, i: dict, now: float) -> bool:
         """Work nobody is moving that `who` may pick up. A finding that needs a second member and was offered to nobody is shown at once."""
@@ -727,10 +728,14 @@ class Team:
         return {"item": row["id"]}
 
     def do_outside_close(self, who: str, ref: str, reason: str) -> dict:
-        """The party that owns the outside record closed it, so the open item closes, whoever holds it and
-        whatever its step. No four-eyes fact is filled in; the item is recorded as closed outside."""
-        id_ = self._carried(who, ref)["id"]
-        reason = self._text(reason, "the reason")
+        """The party that owns the outside record closed it, so the open item closes, whoever holds it, and is
+        recorded as closed outside. A finding is the exception: nothing outside the board closes one. For a
+        finding the closure is news in the log and nothing else, and the finding keeps its two checks."""
+        row = self._carried(who, ref)
+        id_, reason = row["id"], self._text(reason, "the reason")
+        if row["kind"] == "finding":
+            self._log(who, "outside_note", f"item {id_}", f"{KEPT} {reason}")
+            return {"item": id_, "kept": True}
         for question in self.db.execute("SELECT id FROM questions WHERE item=? AND answer IS NULL", (id_,)).fetchall():
             self.db.execute("UPDATE questions SET answer=?, answered_at=? WHERE id=?",
                             (f"not needed: item {id_} was closed outside ({who})", self.clock(), question["id"]))

@@ -215,7 +215,7 @@ class Decisions(unittest.TestCase):
         for what, kind, now, before, has_item, expected in self.ROWS:
             found = record(kind, **now)
             seen = {} if before is None else {found.ref: snap(kind, **before)}
-            plan = mbr.decide({kind: [found]}, seen, {found.ref} if has_item else set(), settings(), True)
+            plan = mbr.decide({kind: [found]}, seen, {found.ref: 1} if has_item else {}, settings(), True)
             did = ("add" if plan.add else "note" if plan.note else "close" if plan.close else "nothing")
             with self.subTest(what=what):
                 self.assertEqual(did, expected)
@@ -228,40 +228,63 @@ class Decisions(unittest.TestCase):
 
     def test_news_and_closure_are_said_in_plain_words_from_structured_fields(self) -> None:
         now = record("incident", signalState="recovered", severity="warning")
-        plan = mbr.decide({"incident": [now]}, {now.ref: snap("incident")}, {now.ref}, settings(), True)
+        plan = mbr.decide({"incident": [now]}, {now.ref: snap("incident")}, {now.ref: 1}, settings(), True)
         self.assertEqual(plan.note, [(now, "Move Big Rocks: the signal went from firing to recovered; the severity went from "
                                            "critical to warning. This is news from outside, not a check.")])
         now = record("case", status="resolved")
-        plan = mbr.decide({"case": [now]}, {now.ref: snap("case")}, {now.ref}, settings(), True)
+        plan = mbr.decide({"case": [now]}, {now.ref: snap("case")}, {now.ref: 1}, settings(), True)
         self.assertEqual(plan.close, [(now, "Move Big Rocks: the case is resolved there. Closed from outside, not by the team.")])
         now = record("incident", caseStatus="closed")
-        plan = mbr.decide({"incident": [now]}, {}, {now.ref}, settings(), True)
+        plan = mbr.decide({"incident": [now]}, {}, {now.ref: 1}, settings(), True)
         self.assertEqual(plan.close[0][1], "Move Big Rocks: the case of this incident is closed there. Closed from outside, not by the team.")
+
+    def test_a_closed_record_is_told_once_to_the_finding_the_board_kept_open(self) -> None:
+        now, closed = record("case", status="resolved"), snap("case", status="resolved")
+        for what, before, closes in (("it was open when last seen", snap("case"), 1), ("it was never seen", None, 1),
+                                     ("it was closed while no item was open for it", closed, 1),
+                                     ("another item was told", {**closed, "kept": 4}, 1),
+                                     ("this item was told", {**closed, "kept": 7}, 0)):
+            plan = mbr.decide({"case": [now]}, {} if before is None else {now.ref: before}, {now.ref: 7}, settings(), True)
+            with self.subTest(what=what):
+                self.assertEqual((len(plan.close), plan.note, plan.add, plan.remember), (closes, [], [], {}))
+        later = record("case", status="closed")  # still closed there, in another word: nothing is said, and it stays told
+        plan = mbr.decide({"case": [later]}, {later.ref: {**closed, "kept": 7}}, {later.ref: 7}, settings(), True)
+        self.assertEqual((plan.close, plan.note, plan.remember), ([], [], {later.ref: later.snapshot()}))
+
+    def test_what_is_kept_of_a_record_holds_only_as_long_as_it_is_true(self) -> None:
+        closed, told = snap("case", status="resolved"), {**snap("case", status="resolved"), "kept": 7, "gone": True}
+        self.assertEqual(mbr.remembered("case", told, snap("case", status="closed")), {**snap("case", status="closed"), "kept": 7})
+        self.assertEqual(mbr.remembered("case", told, snap("case", status="open")), snap("case", status="open"))  # open again
+        self.assertEqual(mbr.remembered("case", None, closed), closed)
+        self.assertEqual(mbr.remembered("case", closed, closed, kept=3), {**closed, "kept": 3})
+        self.assertTrue(mbr.differs({**closed, "gone": True}, closed))  # it is there again
+        self.assertFalse(mbr.differs({**closed, "kept": 7}, closed))
+        self.assertTrue(mbr.differs(closed, snap("case", status="closed")))
 
     def test_at_most_max_new_a_round_the_most_severe_first_and_then_the_oldest(self) -> None:
         read = {"incident": [record("incident", 4, severity="warning"), record("incident", 3), record("incident", 1, severity="warning")],
                 "case": [record("case", 2, priority="low"), record("case", 5), record("case", 6, priority="high")],
                 "issue": [record("issue", 7, level="fatal")]}
-        plan = mbr.decide(read, {}, set(), settings(max_new=5), True)
+        plan = mbr.decide(read, {}, {}, settings(max_new=5), True)
         self.assertEqual([(r.kind, r.id) for r in plan.add], [("incident", uid(3)), ("case", uid(305)), ("issue", uid(207)),
                                                                ("case", uid(306)), ("incident", uid(1))])
         self.assertEqual((plan.later, plan.remember), (2, {}))  # the two that wait are not remembered: they are still new
-        self.assertEqual(len(mbr.decide(read, {}, set(), settings(max_new=50), True).add), 7)
+        self.assertEqual(len(mbr.decide(read, {}, {}, settings(max_new=50), True).add), 7)
 
     def test_the_first_run_counts_the_issues_that_were_already_there(self) -> None:
         open_one, old = record("issue", 3), record("issue", 4, status="resolved")
         read = {"issue": [record("issue", 1), record("issue", 2, level="fatal"), open_one, old, record("issue", 5)]}
-        plan = mbr.decide(read, {}, {open_one.ref}, settings(), False)
+        plan = mbr.decide(read, {}, {open_one.ref: 1}, settings(), False)
         self.assertEqual(plan.add, [])
         self.assertEqual((plan.backlog["count"], plan.backlog["levels"]), (3, {"error": 2, "fatal": 1}))
         self.assertEqual(sorted(plan.backlog["known"]), sorted(r.ref for r in read["issue"] if r.id in (uid(201), uid(202), uid(205))))
         self.assertEqual(plan.remember, {open_one.ref: open_one.snapshot(), old.ref: old.snapshot()})
-        self.assertEqual(mbr.decide({"issue": []}, {}, set(), settings(), False).backlog, {"count": 0, "levels": {}, "known": {}})
-        self.assertIsNone(mbr.decide({"incident": [record("incident")]}, {}, set(), settings(), False).backlog)  # issues were not read
+        self.assertEqual(mbr.decide({"issue": []}, {}, {}, settings(), False).backlog, {"count": 0, "levels": {}, "known": {}})
+        self.assertIsNone(mbr.decide({"incident": [record("incident")]}, {}, {}, settings(), False).backlog)  # issues were not read
 
     def test_a_kind_that_was_not_read_this_round_is_left_alone(self) -> None:
         gone = record("incident", caseStatus="resolved")
-        plan = mbr.decide({"case": []}, {gone.ref: snap("incident")}, {gone.ref}, settings(), True)
+        plan = mbr.decide({"case": []}, {gone.ref: snap("incident")}, {gone.ref: 1}, settings(), True)
         self.assertEqual((plan.add, plan.note, plan.close, plan.remember), ([], [], [], {}))
 
     def test_a_case_that_belongs_to_an_incident_comes_in_with_its_incident_only(self) -> None:
@@ -713,19 +736,45 @@ class Live(unittest.TestCase):
         self.round()
         self.assertEqual(self.both_sides(), before)
 
-    def test_a_finding_linked_to_a_case_closes_from_outside_with_none_of_its_checks_filled_in(self) -> None:
+    def test_a_finding_linked_to_a_case_is_told_once_that_the_case_was_closed_and_keeps_its_checks(self) -> None:
+        ref = f"mbr:case:{uid(301)}"
         self.change(cases=[case(1, status="pending")])  # not a status the connector brings in
         self.assertEqual(self.round()["added"], [])
         self.member("fix", "add", kind="finding", title="Refunds are sent twice", details="two rows in the ledger",
-                    impact="a customer is paid twice", ref=f"mbr:case:{uid(301)}")
+                    impact="a customer is paid twice", ref=ref)
         self.round()
         self.assertEqual(self.calls(("cases", "show"))[-1]["argv"][2], uid(301))  # its status is read, not guessed
         self.assertEqual(self.log("outside_note", "outside_close"), [])
+        before = self.items()
         self.patch("cases", 0, status="resolved")
-        self.assertEqual(self.round()["closed"], [f"mbr:case:{uid(301)}"])
+        summary = self.round()
+        self.assertEqual((summary["ok"], summary["closed"], summary["noted"]), (True, [], [ref]))  # told, not closed
+        (told,) = self.log("outside_note")
+        self.assertEqual(told["body"], team.KEPT + " Move Big Rocks: the case is resolved there. Closed from outside, not by the team.")
+        self.assertEqual((self.log("outside_close"), self.state()["seen"][ref]["kept"], self.state()["open"]), ([], 1, [ref]))
+        after = self.items()
+        for item in before + after:
+            item.pop("idle_minutes")
+        self.assertEqual(after, before)  # the finding still waits for its first check
+        self.assertEqual(after[0]["step"], "finding, waiting for a check by someone other than fix")
+        both = self.both_sides()
+        for _ in range(3):  # the same closed record does not ask again
+            self.assertEqual(self.round(), {"ok": True, "failures": [], "added": [], "noted": [], "closed": [], "written": [], "later": 0})
+        self.assertEqual(self.both_sides(), both)
+        self.patch("cases", 0, status="pending")  # open again there, and closed once more: that is told once more
+        self.assertEqual(self.round()["noted"], [ref])
+        self.assertNotIn("kept", self.state()["seen"][ref])
+        self.patch("cases", 0, status="closed")
+        self.assertEqual(self.round()["noted"], [ref])
+        self.assertEqual([n["body"].startswith(team.KEPT) for n in self.log("outside_note")], [True, False, True])
+        self.member("watch", "validate", item=1, checked="the ledger has both rows", spec="send a refund once")
+        self.member("fix", "take", item=1, next="build it")
+        self.member("fix", "done", item=1, evidence="commit abc123")
+        self.member("watch", "confirm", item=1, seen="one row in the ledger now")
+        self.assertTrue(self.round()["ok"])
         (closed,) = self.member("watch", "board")["done_in_the_last_day"]
-        self.assertEqual(closed["step"], "finding, closed outside (mbr) before it was checked")
-        self.assertEqual([closed["finding"][who] for who in ("validated_by", "fixed_by", "confirmed_by", "refuted_by")], [None] * 4)
+        self.assertEqual((closed["step"], "closed_outside" in closed), ("fixed by fix, confirmed by watch", False))
+        self.assertEqual((len(self.notes(uid(301))), self.operations("case.resolve")), (4, []))  # the case is closed: nothing to propose
 
     def test_a_record_that_is_no_longer_listed_is_read_before_anything_is_concluded(self) -> None:
         self.change(cases=[case(1)])

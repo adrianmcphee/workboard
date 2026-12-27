@@ -388,25 +388,44 @@ class Plan:
     later: int = 0               # new records left for a next round by max_new
 
 
-def _with_item(plan: Plan, record: Record, was: dict | None) -> None:
-    """A record with an open item: closed outside closes it, a change is news on it, and nothing else touches it."""
+def differs(was: dict, now: dict) -> bool:
+    """Whether what was remembered of a record is no longer so: a fact changed, or it was thought gone and is there."""
+    return bool(was.get("gone")) or any(was.get(key) != value for key, value in now.items())
+
+
+def remembered(kind: str, was: dict | None, now: dict, **marks: object) -> dict:
+    """What is kept of a record that was read as `now`: its facts, and the marks that still hold.
+
+    `kept` is the number of the finding the board kept open when it was told that the record is closed. It holds
+    while the record stays closed, so the same closure is told once. A record that was read is not gone."""
+    keep = {"kept": was["kept"]} if was and "kept" in was and is_closed(kind, now) else {}
+    return {**keep, **now, **marks}
+
+
+def _with_item(plan: Plan, record: Record, was: dict | None, item: int) -> None:
+    """A record with an open item: closed outside closes it, a change is news on it, and nothing else touches it.
+
+    The board keeps a finding open when it is told of the closure. Once this item was told, the same closed
+    record does not ask again."""
     now, what = record.snapshot(), {"incident": "case of this incident", "issue": "issue", "case": "case"}[record.kind]
-    if is_closed(record.kind, now):
+    closed = is_closed(record.kind, now)
+    if closed and not (was is not None and was.get("kept") == item):
         plan.close.append((record, f"Move Big Rocks: the {what} is {now['status']} there. Closed from outside, not by the team."))
     elif was is None:
         plan.remember[record.ref] = now
-    elif changed := changes(record.kind, was, now):
+    elif not closed and (changed := changes(record.kind, was, now)):
         plan.note.append((record, f"Move Big Rocks: {'; '.join(changed)}. This is news from outside, not a check."))
-    elif was != now:
+    elif differs(was, now):
         plan.remember[record.ref] = now
 
 
-def decide(read: dict[str, list[Record]], seen: dict[str, dict], open_refs: set[str], settings: Settings,
+def decide(read: dict[str, list[Record]], seen: dict[str, dict], open_refs: dict[str, int], settings: Settings,
            baselined: bool) -> Plan:
     """What to do with the records of the kinds that were read in full this round.
 
-    `seen` is what was remembered of each record, `open_refs` the refs with an open item. A record becomes an
-    item when it is active, has no open item, and is new or came back. A kind that is not in `read` is left alone."""
+    `seen` is what was remembered of each record, `open_refs` the refs with an open item and the number of that
+    item. A record becomes an item when it is active, has no open item, and is new or came back. A kind that is
+    not in `read` is left alone."""
     plan, fresh = Plan(), []
     counting = "issue" in read and not baselined
     if counting:
@@ -415,7 +434,7 @@ def decide(read: dict[str, list[Record]], seen: dict[str, dict], open_refs: set[
         for record in records:
             now, was = record.snapshot(), seen.get(record.ref)
             if record.ref in open_refs:
-                _with_item(plan, record, was)
+                _with_item(plan, record, was, open_refs[record.ref])
             elif kind == "issue" and counting and is_active(kind, now, settings):
                 levels = plan.backlog["levels"]
                 levels[record.severity] = levels.get(record.severity, 0) + 1
@@ -423,7 +442,7 @@ def decide(read: dict[str, list[Record]], seen: dict[str, dict], open_refs: set[
                 plan.backlog["known"][record.ref] = now
             elif is_active(kind, now, settings) and (was is None or is_again(kind, was, now, settings)):
                 fresh.append(record)
-            elif was != now:
+            elif was is None or differs(was, now):
                 plan.remember[record.ref] = now
     fresh.sort(key=lambda record: (RANK.get(record.severity, 3), record.created, record.ref))
     plan.add, plan.later = fresh[:settings.max_new], max(0, len(fresh) - settings.max_new)
@@ -686,13 +705,13 @@ class Connector:
         self.summary: dict = {}
         self.why = ""                 # more about a failed round, for the journal: a refusal of the board in its own
                                       # words, or the kind and the place of a mistake in the connector itself
-        self._open: set[str] = set()  # the refs with an open item, as the board said at the start of the round
+        self._open: dict[str, int] = {}  # the refs with an open item and its number, as the board said this round
 
     # ---- small pieces
 
     def _begin(self) -> None:
         self.summary = {"ok": True, "failures": [], "added": [], "noted": [], "closed": [], "written": [], "later": 0}
-        self.why, self._open = "", set()
+        self.why, self._open = "", {}
         try:
             self.tool = Tool(self.settings, read_token(self.settings.token_file), self._run)
         except Unusable:
@@ -721,16 +740,21 @@ class Connector:
             raise Failure("board")
         return reply
 
-    def _tell(self, verb: str, **args: object) -> bool:
-        """News or closure for the board. A refusal fails this one thing; a board out of reach ends the round."""
+    def _tell(self, verb: str, **args: object) -> dict | None:
+        """News or closure for the board, and its answer. A refusal fails this one thing and gives nothing; a
+        board out of reach ends the round."""
         try:
-            self.board(verb, **args)
+            return self.board(verb, **args)
         except Failure as failure:
             if failure.remote != "refused":
                 raise
             self._failed(failure)
-            return False
-        return True
+            return None
+
+    def _remember(self, record: Record, **marks: object) -> None:
+        """Keep what a record is now, once the board took what there was to say about it."""
+        seen = self.state["seen"]
+        seen[record.ref] = remembered(record.kind, seen.get(record.ref), record.snapshot(), **marks)
 
     # ---- one round
 
@@ -751,11 +775,11 @@ class Connector:
 
     def _round(self) -> None:
         reply = self._meet(self.board("outside_log", after=self.state["cursor"]))
-        open_refs = self._open = {entry["ref"] for entry in reply["open"]}
+        open_refs = self._open = {entry["ref"]: entry["item"] for entry in reply["open"]}
         read, gone = self._read(open_refs)
         plan = decide(read, self.state["seen"], open_refs, self.settings, self.state["baselined"])
         self._inward(plan, gone, open_refs)
-        self.state.update(open=sorted((open_refs | set(self.summary["added"])) - set(self.summary["closed"])),
+        self.state.update(open=sorted((set(open_refs) | set(self.summary["added"])) - set(self.summary["closed"])),
                           turn=self.state["turn"] + 1)
         self._save()
         self._outward(reply["log"])
@@ -765,7 +789,8 @@ class Connector:
         if not (isinstance(reply.get("board"), str) and re.fullmatch(r"[0-9A-Za-z]{1,64}", reply["board"])
                 and isinstance(reply.get("prefix"), str) and team.PREFIX.fullmatch(reply["prefix"])
                 and isinstance(reply.get("log"), list) and isinstance(reply.get("open"), list)
-                and all(isinstance(entry, dict) and isinstance(entry.get("ref"), str) for entry in reply["open"])):
+                and all(isinstance(entry, dict) and isinstance(entry.get("ref"), str) and isinstance(entry.get("item"), int)
+                        for entry in reply["open"])):
             raise Failure("board")
         known = self.state["board"]
         self.state.update(board=reply["board"], prefix=reply["prefix"])
@@ -795,7 +820,7 @@ class Connector:
             raise Failure("contract")
         return record
 
-    def _read(self, open_refs: set[str]) -> tuple[dict[str, list[Record]], list[str]]:
+    def _read(self, open_refs: dict[str, int]) -> tuple[dict[str, list[Record]], list[str]]:
         """The records of each kind that could be read in full, and the refs Move Big Rocks no longer shows.
 
         A kind whose list failed is left out for this round. A record with an open item, or one that was active
@@ -812,7 +837,7 @@ class Connector:
                     break
             of_incidents |= {record.case for record in read.get("incident", []) if record.case}
         have = {record.ref for records in read.values() for record in records}
-        wanted = [ref for ref in sorted(open_refs | set(seen)) if ref not in have and self._wants(ref, open_refs, read)]
+        wanted = [ref for ref in sorted(set(open_refs) | set(seen)) if ref not in have and self._wants(ref, open_refs, read)]
         first = self.state["turn"] * MAX_SHOWS % max(1, len(wanted))  # when there are too many for one round, each gets its turn
         gone: list[str] = []
         for ref in (wanted[first:] + wanted[:first])[:MAX_SHOWS]:
@@ -829,7 +854,7 @@ class Connector:
                 read[kind].append(record)
         return read, gone
 
-    def _wants(self, ref: str, open_refs: set[str], read: dict[str, list[Record]]) -> bool:
+    def _wants(self, ref: str, open_refs: dict[str, int], read: dict[str, list[Record]]) -> bool:
         """Whether a record no list holds is read on its own: it has an open item, or it was active when last seen."""
         named = parse_ref(ref, self.state["prefix"])
         if not named or named[0] not in read:
@@ -853,16 +878,15 @@ class Connector:
         self.summary["added"].append(item["ref"])
         return "added"
 
-    def _inward(self, plan: Plan, gone: list[str], open_refs: set[str]) -> None:
+    def _inward(self, plan: Plan, gone: list[str], open_refs: dict[str, int]) -> None:
         seen = self.state["seen"]
-        seen.update(plan.remember)
+        for ref, now in plan.remember.items():
+            seen[ref] = remembered(parse_ref(ref, self.state["prefix"])[0], seen.get(ref), now)
         for record, reason in plan.close:
-            if self._tell("outside_close", ref=record.ref, reason=reason):
-                seen[record.ref] = record.snapshot()
-                self.summary["closed"].append(record.ref)
+            self._close(record, reason, open_refs[record.ref])
         for record, text in plan.note:
-            if self._tell("outside_note", ref=record.ref, text=text):
-                seen[record.ref] = record.snapshot()
+            if self._tell("outside_note", ref=record.ref, text=text) is not None:
+                self._remember(record)
                 self.summary["noted"].append(record.ref)
         for ref in gone:
             self._gone(ref, ref in open_refs)
@@ -875,12 +899,22 @@ class Connector:
         if plan.backlog is not None:
             self._backlog(plan.backlog)
 
+    def _close(self, record: Record, reason: str, item: int) -> None:
+        """Say that the record was closed where it lives. The board closes the item, or keeps it when it is a
+        finding: then the finding was told, which is news and no closure, and it is not told again."""
+        reply = self._tell("outside_close", ref=record.ref, reason=reason)
+        if reply is None:
+            return
+        kept = reply.get("kept") is True
+        self._remember(record, **({"kept": item} if kept else {}))
+        self.summary["noted" if kept else "closed"].append(record.ref)
+
     def _gone(self, ref: str, has_item: bool) -> None:
         """A record Move Big Rocks no longer shows closes nothing. It is said once on its open item."""
         known = self.state["seen"].get(ref, {})
         if known.get("gone"):
             return
-        if not has_item or self._tell("outside_note", ref=ref, text=GONE):
+        if not has_item or self._tell("outside_note", ref=ref, text=GONE) is not None:
             self.state["seen"][ref] = {**known, "gone": True}
             if has_item:
                 self.summary["noted"].append(ref)
@@ -1030,12 +1064,12 @@ class Connector:
         self.state["prefix"] = self.state["prefix"] or "mbr"
         try:
             self._begin()
-            open_refs = set(self.state["open"])
+            open_refs = {ref: self.state["seen"].get(ref, {}).get("kept", 0) for ref in self.state["open"]}
             read, gone = self._read(open_refs)
             plan = decide(read, self.state["seen"], open_refs, self.settings, self.state["baselined"])
         except Failure as failure:
             self._failed(failure)
-            plan, gone, open_refs = Plan(), [], set()
+            plan, gone, open_refs = Plan(), [], {}
         add = [{"ref": r.ref, "kind": KIND[r.kind], "title": r.title, "to": (getattr(self.settings, SECTION[r.kind]) or {}).get("to"),
                 "with_text_from_outside": bool(r.outside)} for r in plan.add]
         if plan.backlog and plan.backlog["count"]:

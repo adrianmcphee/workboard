@@ -627,7 +627,7 @@ workboard team reopen item=7 seen="build 413: still empty after the second resta
 
 One member cannot fill both sides of either check under any verb: a finding cannot be taken by, handed to or offered to the member who may not do its next step. `start` and `board` show each finding's step in plain words, such as "finding, waiting for a check by someone other than watch", "validated by care, to fix" and "fixed by fix, waiting for confirmation by someone other than fix". A finding that waits for a second member and was offered to nobody is listed at once, under `nobody_has_these`, for every member who may do that step. One that was offered to a member is listed for the others after `unowned_minutes` (30), like any work nobody picked up.
 
-**Some members never check.** A member account that is a script, such as a mail desk or a release tool, is not a second pair of eyes. Give it `checks = false`. It still adds, takes, notes, hands over and closes ordinary work. It may report a finding, and it may build a fix from a spec. `validate`, `refute`, `confirm` and `reopen` are refused for it. It cannot take a finding that waits for a check or a confirmation, and such a finding is never offered to it, handed to it or listed for it. Its own finding still needs a check by a member who may check. When it found the problem, the fix is offered to the validator for confirmation, or to nobody when the validator built the fix. The relay and connectors never check, whatever their settings say. A team in which fewer than two members may check is refused when its settings are loaded, because a finding could never pass.
+**Some members never check.** A member account that is a script, such as a mail desk or a release tool, is not a second pair of eyes. Give it `checks = false`. It still adds, takes, notes, hands over and closes ordinary work. It may report a finding, and it may build a fix from a spec. `validate`, `refute`, `confirm` and `reopen` are refused for it. It cannot take a finding that waits for a check or a confirmation, and such a finding is never offered to it, handed to it or listed for it. Its own finding still needs a check by a member who may check. When it found the problem, the fix is offered to the validator for confirmation, or to nobody when the validator built the fix. The relay and connectors never check, whatever their settings say, and nothing outside the board closes a finding: when a connector reports that the record a finding is linked to was closed, the finding gets one line of news and keeps both checks. A team in which fewer than two members may check is refused when its settings are loaded, because a finding could never pass.
 
 **Updates are agreed before you see them.** A draft is posted when a second member has checked it. An objection holds it until the author revises it. If they still disagree when `review_minutes` runs out, you get the update with the objection beside it. `urgent=yes` posts at once, marked as unchecked, and the check follows as a second message.
 
@@ -643,14 +643,15 @@ A connector is an account that carries facts between the board and a record kept
 |---|---|
 | `add kind= title= ref=<prefix>:... [details=] [outside=] [to=] [again=yes]` | Brings a record in as an item. The ref is required and starts with the connector's own prefix. `kind=finding` is refused: a member who sees a problem in a record adds the finding. A record whose item was closed is refused unless the connector says `again=yes`, which it does when the record came back. The board remembers this, also when the connector lost its own memory |
 | `outside_note ref= text= [outside=]` | Adds news from the record to the log of the open item with that ref. It changes nothing else on the item: not its owner, state, next step, lease or any four-eyes fact. `item=<number>` in place of `ref=` names one exact item, open or closed |
-| `outside_close ref= reason=` | The party that owns the record closed it, so the open item closes with `reason` as its evidence, whoever holds it and whatever its step |
+| `outside_close ref= reason=` | The party that owns the record closed it, so the open item closes with `reason` as its evidence, whoever holds it. A finding does not close: the board adds the closure to its log as news and answers `kept` |
 | `outside_log [after=<log id>]` | What members did with the items whose ref starts with the connector's prefix, oldest first and at most 200 at a time, with each item's ref, kind and state and, for a finding, its step and facts. It also lists which of those items are open, and gives the board's own name. It never returns text from outside, the connector's own entries, or anything about an item of another prefix or without a ref |
 
 Three rules follow.
 
 - **News is not a check.** `outside_note` cannot move a finding. A signal that recovered is a note on the item, and a second member still has to validate, confirm or refute it.
-- **Whoever owns the record outranks the board.** `outside_close` closes the item as closed outside. None of `validated_by`, `fixed_by` and `confirmed_by` is filled in, and `board` and `start` say so in words, for example "finding, closed outside (mbr) before it was confirmed". A question that waited on the item is withdrawn, and you get one line saying that it needs no answer.
-- **A member may link an item of their own to a record** by giving it a ref with the connector's prefix, for example a finding with `ref=mbr:case:...`. The connector then carries news and closure for it as for any other item. One open item per ref still holds.
+- **Whoever owns the record outranks the board on ordinary work.** `outside_close` closes the item as closed outside, and `board` and `start` say so in words: "closed outside (mbr)". A question that waited on the item is withdrawn, and you get one line saying that it needs no answer.
+- **Nothing outside the board closes a finding.** `outside_close` on a finding changes nothing on it. The log gets one line, "Its record was closed outside; the finding keeps its checks.", with the reason, and the finding still needs its check and its confirmation by a second member, or a refutation. Four-eyes never depends on what another system says.
+- **A member may link an item of their own to a record** by giving it a ref with the connector's prefix, for example a finding with `ref=mbr:case:...`. The connector then carries news for it as for any other item, and closure too unless it is a finding. One open item per ref still holds.
 
 Text a stranger wrote goes in `outside=`. It is stored apart and withheld from members without `outside = true`, as it is for any item.
 
@@ -668,7 +669,7 @@ The two sides are not equal. Move Big Rocks owns the incident, the issue or the 
 |---|---|---|
 | In | An incident, an issue or a case is new, or came back | Adds one board item with ref `mbr:incident:<id>`, `mbr:issue:<id>` or `mbr:case:<id>` |
 | In | Its signal, status or severity changed while its item is open | Adds news to the item with `outside_note`. Nothing else on the item changes |
-| In | It was resolved or closed there by a person | Closes the open item with `outside_close`, recorded as closed outside |
+| In | It was resolved or closed there by a person | Closes the open item with `outside_close`, recorded as closed outside. A finding stays open and gets the closure as news, once |
 | Out | A member took a step on a linked item | Writes one internal note on the case: who did what, on which item, their words, and the finding's step |
 | Out | A linked item was closed by the team | Proposes to resolve the case, with the closing evidence as the reason. A person approves it in Move Big Rocks |
 
@@ -676,7 +677,7 @@ Three rules hold whatever the settings say.
 
 1. **Move Big Rocks never moves a finding through a four-eyes step.** A signal that recovered is news on the item. A second member still has to confirm.
 2. **The board never resolves a case and never answers a customer.** The connector writes internal notes and proposes. It never approves, replies, assigns or sets a status.
-3. **A person outranks both.** When the case is resolved or closed in Move Big Rocks, the open item closes as closed outside, with none of the four-eyes facts filled in.
+3. **A person outranks both on ordinary work, and nobody outside the board closes a finding.** When the case is resolved or closed in Move Big Rocks, the open item closes as closed outside. A finding linked to that case is told once and keeps its two checks.
 
 ```toml
 # /etc/team-mbr/mbr.toml
@@ -713,7 +714,7 @@ Leave a table out and that kind is not read. `write_back` may also name `add`, `
 - At most `max_new` new items come in each round. The rest wait for the next round.
 - On the first run the unresolved issues that are already there become one item of kind `chore` with ref `mbr:issues:backlog` and a count for each level. From then on a new issue comes in on its own.
 - A canary incident never comes in. The case that belongs to an incident comes in with its incident, not a second time.
-- A member may link an item of their own, for example a finding with `ref=mbr:case:<id>`. The connector then carries news, closure and notes for it.
+- A member may link an item of their own, for example a finding with `ref=mbr:case:<id>`. The connector then carries news and notes for it, and closure when it is not a finding. When the team closes a finding whose case is already resolved or closed, the note is written and nothing is proposed.
 - Closure comes only from a status the connector read: resolved or closed, for an issue resolved. A record that is missing from a list is read on its own before anything is concluded. One that Move Big Rocks no longer shows closes nothing; the item gets one line saying so.
 - A list of which a page failed is not used at all in that round. Incidents, issues and cases fail apart.
 
@@ -747,7 +748,7 @@ The token file must be a plain file with mode 600 that belongs to that account, 
 In Move Big Rocks, the agent the token belongs to needs to read incidents, issues and cases, and `case:write` for notes and proposals. Do not give it permission to reply to customers or to approve operations. The connector never asks for either, and without the permission a mistake cannot do it.
 
 - `--once` runs one round and exits with 0 when it worked and with 1 when it did not.
-- `--dry-run` reads Move Big Rocks and prints, as JSON, what a round would add, note and close, and any write that is still waiting. It does not ask the board, write to Move Big Rocks or touch the state file. It works from what the last real round knew of the board, so it cannot show what members did since. It exits with 1 when a read failed.
+- `--dry-run` reads Move Big Rocks and prints, as JSON, what a round would add, note and close, and any write that is still waiting. It does not ask the board, write to Move Big Rocks or touch the state file. It works from what the last real round knew of the board, so it cannot show what members did since. It does not know the kind of an item either, so a finding it lists under `close` would only be told and stay open. It exits with 1 when a read failed.
 
 **When it stops or fails.** A failed round never ends the connector. It prints one line for each round, such as `mbr connector: failed (auth), added 0, noted 0, closed 0, wrote 0`, with one of six codes: `auth`, `unreachable`, `unsupported`, `contract`, `board` or `other`. After a refused credential, or after three failed rounds in a row, it adds one board item of kind `incident` with ref `mbr:connector:down` and the code. When a round works again it adds a line to that item. A member closes it. If the connector cannot reach the board at all, or is not running, the board says so itself in `quiet_connectors`. The connector refuses to start, with exit code 2 and a sentence that says why, only when its settings, its credential file or its state file cannot be used, or when another connector already holds the same state file. `SIGTERM` stops it after the round that is under way.
 

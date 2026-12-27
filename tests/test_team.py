@@ -863,39 +863,75 @@ class Connector(Board):
         with self.assertRaisesRegex(Refused, "the reason is needed"):
             self.do("mbr", "outside_close", ref="mbr:case:7", reason=" ")
 
-    def test_outside_close_on_a_finding_fills_none_of_the_four_eyes_facts(self) -> None:
-        for step, word, facts in (("check", "checked", (None, None)), ("fix", "fixed", ("growth", None)),
-                                  ("confirm", "confirmed", ("growth", "fix"))):
+    KEPT = "Its record was closed outside; the finding keeps its checks. "
+
+    def test_outside_close_never_closes_a_finding_whatever_its_step(self) -> None:
+        steps = {"check": "finding, waiting for a check by someone other than watch", "fix": "validated by growth, to fix",
+                 "confirm": "fixed by fix, waiting for confirmation by someone other than fix"}
+        for step, words in steps.items():
             with self.subTest(step):
                 ref = f"mbr:case:{step}"
                 item = self.finding(ref, step)
-                before = self.rows(item)[1]
-                self.do("mbr", "outside_close", ref=ref, reason="resolved in Move Big Rocks")
-                self.assertEqual(self.rows(item)[1], before)
-                closed = self.closed(item)
-                self.assertEqual((closed["step"], closed["closed_outside"], closed["evidence"]),
-                                 (f"finding, closed outside (mbr) before it was {word}", "mbr", "resolved in Move Big Rocks"))
-                found = closed["finding"]
-                self.assertEqual((found["validated_by"], found["fixed_by"], found["confirmed_by"], found["refuted_by"]),
-                                 (*facts, None, None))
-                news = self.do("growth", "start")["news"][-1]
-                self.assertEqual((news["action"], news["step_now"]), ("outside_close", closed["step"]))
-                for who, verb, args in (("growth", "validate", {"checked": "x", "spec": "y"}), ("growth", "refute", {"reason": "x"}),
-                                        ("watch", "confirm", {"seen": "x"}), ("watch", "reopen", {"seen": "x"}),
-                                        ("fix", "take", {"next": "x"}), ("fix", "done", {"evidence": "x"})):
-                    with self.subTest(verb), self.assertRaisesRegex(Refused, f"item {item} is done|item {item} is not yours"):
-                        self.do(who, verb, item=item, **args)
-        self.assertEqual(self.do("watch", "board")["items"], [])
+                before, entries = self.rows(item), self.team.verify_log()
+                self.now += 600
+                self.assertEqual(self.do("mbr", "outside_close", ref=ref, reason="resolved in Move Big Rocks"),
+                                 {"item": item, "kept": True})
+                self.assertEqual(self.rows(item), before)  # state, owner, offer, evidence, time and every four-eyes fact
+                shown = self.item(item)
+                self.assertEqual((shown["step"], shown["state"], "closed_outside" in shown), (words, "open", False))
+                self.assertEqual(self.team.verify_log(), entries + 1)
+                last = self.do("gate", "log", after=entries)["log"][0]
+                self.assertEqual((last["member"], last["action"], last["subject"], last["body"]),
+                                 ("mbr", "outside_note", f"item {item}", self.KEPT + "resolved in Move Big Rocks"))
+                self.assertIn(ref, [o["ref"] for o in self.do("mbr", "outside_log")["open"]])
+        self.assertEqual(self.team.db.execute("SELECT COUNT(*) FROM closed_outside").fetchone()[0], 0)
+        self.assertEqual((len(self.do("watch", "board")["items"]), self.do("watch", "board")["done_in_the_last_day"]), (3, []))
+        self.assertEqual(self.posts(), [])
 
-    def test_outside_close_on_a_finding_a_member_holds_for_its_check(self) -> None:
+    def test_a_finding_whose_record_was_closed_outside_still_passes_both_checks(self) -> None:
         item = self.finding("mbr:case:7")
         self.do("growth", "take", item=item, next="repeat the steps")
         self.do("mbr", "outside_close", ref="mbr:case:7", reason="closed in Move Big Rocks")
+        row = self.item(item)
+        self.assertEqual((row["owner"], row["state"], row["finding"]["validated_by"]), ("growth", "doing", None))
+        with self.assertRaisesRegex(Refused, "validate or refute it first"):  # a record closed outside is not a check
+            self.do("growth", "done", item=item, evidence="closed in Move Big Rocks")
+        self.do("growth", "validate", item=item, checked="same steps", spec="there after restart; a test; no more", to="fix")
+        self.do("mbr", "outside_close", ref="mbr:case:7", reason="closed in Move Big Rocks")
+        self.do("fix", "take", item=item, next="write the failing test")
+        self.do("fix", "done", item=item, evidence="commit abc123")
+        self.assertEqual(self.do("mbr", "outside_close", ref="mbr:case:7", reason="closed in Move Big Rocks"),
+                         {"item": item, "kept": True})
+        with self.assertRaisesRegex(Refused, "you fixed item 1"):  # nor is it a confirmation
+            self.do("fix", "confirm", item=item, seen="closed in Move Big Rocks")
+        self.do("watch", "confirm", item=item, seen="build 413: there after 3 restarts")
         closed = self.closed(item)
-        self.assertEqual((closed["owner"], closed["step"], closed["finding"]["validated_by"], closed["finding"]["refuted_by"]),
-                         ("growth", "finding, closed outside (mbr) before it was checked", None, None))
-        with self.assertRaisesRegex(Refused, "item 1 is done"):
-            self.do("growth", "validate", item=item, checked="x", spec="y")
+        self.assertEqual((closed["step"], "closed_outside" in closed), ("fixed by fix, confirmed by watch", False))
+        with self.assertRaisesRegex(Refused, "there is no open item for mbr:case:7"):
+            self.do("mbr", "outside_close", ref="mbr:case:7", reason="late")
+
+    def test_a_finding_keeps_its_question_and_its_refusals_when_its_record_was_closed_outside(self) -> None:
+        item = self.finding("mbr:case:7", "fix")
+        self.do("fix", "take", item=item, next="ask")
+        self.do("fix", "ask", item=item, question="Fix it now or after the release?", options="Now | After")
+        self.do("mbr", "outside_close", ref="mbr:case:7", reason="closed in Move Big Rocks")
+        self.assertEqual((self.rows(item)[0]["state"], self.rows(item)[2][0]["answer"]), ("waiting", None))
+        for args, why in (({"ref": "mbr:case:7", "reason": " "}, "the reason is needed"),
+                          ({"ref": "crm:lead:3", "reason": "x"}, "mbr carries news about mbr: records only")):
+            with self.subTest(args=args), self.assertRaisesRegex(Refused, why):
+                self.do("mbr", "outside_close", **args)
+
+    def test_a_finding_that_an_earlier_board_closed_outside_still_reads(self) -> None:
+        item = self.finding("mbr:case:7", "fix")
+        self.team.db.execute("UPDATE items SET state='done', evidence='resolved in Move Big Rocks' WHERE id=?", (item,))
+        self.team.db.execute("INSERT INTO closed_outside (item, connector, at) VALUES (?,?,?)", (item, "mbr", self.now))
+        self.restart()
+        closed = self.closed(item)
+        self.assertEqual((closed["closed_outside"], closed["step"], closed["finding"]["validated_by"], closed["finding"]["fixed_by"]),
+                         ("mbr", "closed outside (mbr)", "growth", None))
+        self.assertEqual(self.do("mbr", "outside_log")["open"], [])
+        self.assertTrue(self.do("watch", "start")["news"])
+        self.assertEqual(self.carried(again="yes"), item + 1)
 
     def test_outside_close_leaves_no_question_waiting(self) -> None:
         item = self.carried()
@@ -1053,9 +1089,10 @@ class Connector(Board):
         self.do("mbr", "outside_note", ref="mbr:case:7", text="status now open")
         self.do("mbr", "outside_close", ref="mbr:case:7", reason="resolved in Move Big Rocks")
         self.do("growth", "validate", item=2, checked="same steps", spec="there after restart; a test; no more")
-        self.do("mbr", "outside_close", ref="mbr:case:8", reason="resolved in Move Big Rocks")
-        self.assertEqual([(d["id"], d["step"]) for d in self.do("fix", "board")["done_in_the_last_day"]],
-                         [(1, "closed outside (mbr)"), (2, "finding, closed outside (mbr) before it was fixed")])
+        self.assertEqual(self.do("mbr", "outside_close", ref="mbr:case:8", reason="resolved in Move Big Rocks"),
+                         {"item": 2, "kept": True})
+        self.assertEqual([(d["id"], d["step"]) for d in self.do("fix", "board")["done_in_the_last_day"]], [(1, "closed outside (mbr)")])
+        self.assertEqual([(i["id"], i["step"]) for i in self.do("fix", "board")["items"]], [(2, "validated by growth, to fix")])
         self.assertEqual(self.carried("mbr:case:9"), 3)
         self.assertEqual(self.team.verify_log(), 9)
         self.assertEqual(self.do("watch", "board")["quiet_connectors"], [])
