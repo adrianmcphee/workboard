@@ -589,6 +589,14 @@ fix   = { uid = 2002 }
 desk  = { uid = 2003, checks = false }  # a script: shares ordinary work, never checks a finding
 gate  = { uid = 2009, relay = true }    # your chat bridge: passes messages, takes no part
 mbr   = { uid = 2010, connector = "mbr" }  # carries facts to and from an outside record, takes no part
+
+[[team.duties]]                          # what somebody has to look at again and again; see "Duties and gaps"
+key = "site-works"                       # its name in this file; never change it
+title = "Does the site work for people now?"
+what = "Open the health figures and the home page."
+owner = "watch"
+standin = "fix"
+hours = 14                               # how long it may go without anybody looking
 ```
 
 ```sh
@@ -605,6 +613,7 @@ workboard team finish read_up_to=118                    # last call of every run
 | Report a problem and see it through | `add kind=finding`, then another member uses `validate` or `refute`; after the fix (`take`, `done`), a member other than the fixer uses `confirm` or `reopen` |
 | Ask you to choose | `ask item= question= options="Go back \| Wait"`. The item waits for your answer. A second question must say why it is a different decision |
 | Tell you something | `draft`, then another member uses `agree` or `object`. The author may `revise` or `withdraw` |
+| Look after what comes back | `did duty= saw=` when they looked, `cannot duty= because=` when they cannot. `propose`, `accept` and `decline` change who does what |
 | Answer you | `pick`, then `respond how=answer`, `do`, `rule` or `disagree` |
 | Carry facts to and from a record kept elsewhere | Only a connector: `add ref=<prefix>:...`, `outside_note`, `outside_close`, `outside_log`. See [Connectors](#connectors) |
 
@@ -631,11 +640,37 @@ One member cannot fill both sides of either check under any verb: a finding cann
 
 **Updates are agreed before you see them.** A draft is posted when a second member has checked it. An objection holds it until the author revises it. If they still disagree when `review_minutes` runs out, you get the update with the objection beside it. `urgent=yes` posts at once, marked as unchecked, and the check follows as a second message.
 
-**An incident that nobody has is shown to everyone at once.** One that was offered to a member and left alone is shown to the others after `incident_minutes` (10). A question that waits a day (`remind_hours`) is repeated once, and `unask question= reason=` takes one back.
+**An incident or a gap that nobody has is shown to everyone at once.** One that was offered to a member and left alone is shown to the others after `incident_minutes` (10). A question that waits a day (`remind_hours`) is repeated once, and `unask question= reason=` takes one back.
 
 **What you say has an effect.** One member answers; if you addressed someone, that member goes first. A request becomes an item with an owner. Messages are short (`message_length`, 400 characters). A correction becomes a rule that every member reads at the start of every run until you drop it. A member may disagree with you once on a subject, with a reason, and then does what you decided.
 
-The relay uses `heard`, `answered`, `pause`, `drop_rule`, `outbox`, `sent` and `log`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.
+The relay uses `heard`, `answered`, `pause`, `drop_rule`, `drop_duty`, `outbox`, `sent` and `log`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.
+
+### Duties and gaps
+
+An item is one piece of work and ends. A duty comes back: somebody looks at it at least every `hours` hours and says what they saw. The duties are in the settings, each with an owner and a stand-in who is another member. `start` gives every member its own duties with the time each is due, the list of who does what, and under `duties_due` what it has to look at now.
+
+```sh
+workboard team did duty=1 saw="health is good; the home page opens in 1 second; 412 products in the shop"
+workboard team cannot duty=1 because="the tool refuses my key"
+workboard team add kind=gap title="Nobody reads the store reviews"
+workboard team propose title="Is the website right on a phone?" what="Open the home page as a phone sees it." owner=fix standin=growth hours=26 why="The posters send people there and nobody looked."
+workboard team accept duty=9
+```
+
+**A gap becomes somebody's work.** There are three ways the board notices one:
+
+1. **Nobody looked.** The stand-in gets the duty when it is `standin_hours` (3) late, or at once when the owner is known to be away. When it is twice as late, the board adds an item of kind `gap` for everyone. Whoever takes that item may do the duty, and `did` closes it.
+2. **A member cannot do it.** `cannot` makes a gap for the other of the two. When that one cannot either, it is for everyone.
+3. **No duty covers it.** A member who sees work that belongs to nobody adds an item of kind `gap`.
+
+A gap is solved by doing the work, by a better division (`propose replaces=<duty>`), or by asking you.
+
+**The team may change who does what, but no member does it alone.** A proposal counts from the yes of its new owner, or of its stand-in when the owner proposed it. If that member says nothing for `unowned_minutes`, a colleague may accept, and then gets that part. You get one line for each change. A new division keeps the history of the old one and survives a restart. It gives way when you change that duty in the settings. The team cannot end a duty: only you can, through the relay (`drop_duty`) or by taking it out of the settings.
+
+**A member that stopped is missed.** A member whose program cannot run says nothing by itself. The program that starts it calls `start` to ask what waits, `finish` after a run that ended well, and `failed why=` after one that did not. A member that has failed for `stuck_minutes` (60), or has not called for `silent_minutes` (30), becomes an incident for a colleague who can work, and its duties go to their stand-ins. The incident closes by itself when the member works again. When nobody can work, the board tells you so itself, once.
+
+Time in which the team was paused, or the board was not running, does not count as nobody looking. A duty makes no gap before its owner or its stand-in has worked at least once, so a team that is still being set up stays quiet. Duties are for members who may check: a script, the relay and a connector have none.
 
 ### Connectors
 

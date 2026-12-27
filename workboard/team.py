@@ -16,6 +16,9 @@ A connector is an account that carries facts between the board and a record
 kept elsewhere. It adds items, adds news to them, closes one when its record was
 closed outside, and reads what members did with them. It takes no part in the
 work, and it never closes a finding: for a finding the closure is only news.
+
+What has to be looked at again and again is a duty, with an owner and a
+stand-in; see duties.py.
 """
 from __future__ import annotations
 
@@ -35,11 +38,12 @@ import threading
 import time
 import tomllib
 
-from . import store
+from . import duties, store
+from .refused import Refused
 
 SOCKET_ENV = "WORKBOARD_TEAM_SOCKET"
 MAX_REQUEST = 64 * 1024
-KINDS = ("incident", "support", "growth", "fix", "chore", "finding")
+KINDS = ("incident", "support", "growth", "fix", "chore", "finding", "gap")
 RESPONSES = ("answer", "do", "rule", "disagree")
 PREFIX = re.compile(r"[a-z][a-z0-9]{0,15}")  # what a connector's refs start with, before the colon
 MAX_REF = 200
@@ -117,10 +121,6 @@ PRIVATE = (
 )
 
 
-class Refused(ValueError):
-    """The request breaks a rule of the board. The message says which."""
-
-
 def roles(members: dict[str, dict]) -> tuple[dict[str, str], list[str], list[str]]:
     """Who carries facts (each connector and its prefix), who works, and who may check a finding.
 
@@ -136,6 +136,8 @@ def roles(members: dict[str, dict]) -> tuple[dict[str, str], list[str], list[str
             raise Refused(f"{name} cannot be both the relay and a connector")
         if not isinstance(prefix, str) or not PREFIX.fullmatch(prefix):
             raise Refused(f"{name}: a connector's prefix is a short lower-case word, such as mbr")
+        if f"{prefix}:" in duties.OWN_REFS:
+            raise Refused(f"{name}: the board itself uses the prefix {prefix}")
         if prefix in connectors.values():
             raise Refused(f"two connectors share the prefix {prefix}, so the board cannot tell their records apart")
         connectors[name] = prefix
@@ -148,7 +150,7 @@ def roles(members: dict[str, dict]) -> tuple[dict[str, str], list[str], list[str
     return connectors, workers, checkers
 
 
-class Team:
+class Team(duties.Duties):
     """Every rule of the board, over one database. `who` is always a proven identity."""
 
     def __init__(self, path: Path, settings: dict, clock=time.time):
@@ -157,6 +159,8 @@ class Team:
         self.person: str = settings.get("person", "person")
         if self.person in self.members:
             raise Refused("the person cannot also be a member")
+        if duties.BOARD in self.members:
+            raise Refused(f"no member can be called {duties.BOARD}: the board writes under that name itself")
         self.connectors, self.workers, self.checkers = roles(self.members)
         self.connector_writes = int(settings.get("connector_hourly_writes", CONNECTOR_HOURLY_WRITES))
         self.quiet_s = float(settings.get("connector_quiet_minutes", 15)) * 60
@@ -174,9 +178,10 @@ class Team:
         self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + duties.SCHEMA)
         with store.write(self.db):
             self._first_seen()
+            self._set_duties(settings)
 
     def _first_seen(self) -> None:
         """Give the board a name of its own, and note when it first saw each connector under its prefix.
@@ -214,7 +219,7 @@ class Team:
     def _row(self, table: str, id_: int) -> sqlite3.Row:
         row = self.db.execute(f"SELECT * FROM {table} WHERE id=?", (int(id_),)).fetchone()
         if not row:
-            raise Refused(f"there is no {table.rstrip('s')} {id_}")
+            raise Refused(f"there is no {'duty' if table == 'duties' else table.rstrip('s')} {id_}")
         return row
 
     @staticmethod
@@ -259,6 +264,8 @@ class Team:
             raise Refused("a connector brings in records; a member who sees a problem in one adds the finding")
         if prefix and not (isinstance(ref, str) and ref.startswith(f"{prefix}:") and len(prefix) + 1 < len(ref) <= MAX_REF):
             raise Refused(f"a connector's item needs ref={prefix}:... (at most {MAX_REF} characters), so its record is known")
+        if ref and str(ref).startswith(duties.OWN_REFS):
+            raise Refused("the board adds those itself; say it with cannot duty=N because=..., or leave ref= out")
         if ref:
             same = self.db.execute("SELECT id, owner FROM items WHERE ref=? AND state!='done'", (ref,)).fetchone()
             if same:
@@ -459,11 +466,11 @@ class Team:
 
     def _waits_unseen(self, who: str, i: dict, now: float) -> bool:
         """Work nobody is moving that `who` may pick up. What was offered to nobody is shown at once when it cannot wait: a
-        finding that needs a second member, and an incident. An incident somebody was offered and left is shown sooner."""
+        finding that needs a second member, an incident and a gap. An incident somebody was offered and left is shown sooner."""
         step, barred = self._step(i.get("finding"))
         if i["owner"] or i["offered_to"] == who or barred == who or (step in ("check", "confirm") and who not in self.checkers):
             return False
-        if not i["offered_to"] and (step in ("check", "confirm") or i["kind"] == "incident"):
+        if not i["offered_to"] and (step in ("check", "confirm") or i["kind"] in ("incident", "gap")):
             return True
         return now - i["updated_at"] >= (self.incident_s if i["kind"] == "incident" else self.unowned_s)
 
@@ -603,8 +610,9 @@ class Team:
         self._log(row["author"], "post", f"update {row['id']}", footer)
 
     def settle(self) -> None:
-        """Post what is agreed or out of time, free work nobody is moving, and repeat a question that waits a day."""
+        """Post what is agreed or out of time, free work nobody is moving, and turn a duty nobody did into work."""
         now = self.clock()
+        self._settle_duties(now)
         self._remind(now)
         for row in self.db.execute("SELECT * FROM updates WHERE state='draft'").fetchall():
             views = self.db.execute("SELECT * FROM views WHERE update_id=? AND revision=? ORDER BY at",
@@ -694,6 +702,8 @@ class Team:
         self._relay(who)
         paused = str(on).lower() in ("yes", "true", "1")
         store.set_meta(self.db, "paused", "yes" if paused else "")
+        if not paused:
+            store.set_meta(self.db, "resumed_at", repr(self.clock()))
         self._log(self.person, "pause" if paused else "resume", "team")
         return {"paused": paused}
 
@@ -812,11 +822,13 @@ class Team:
             "SELECT id, owner, title, evidence FROM items WHERE state='done' AND updated_at>? ORDER BY id", (now - 86400,))]
         self._show_steps(items + done)
         return {"paused": bool(store.get_meta(self.db, "paused")), "quiet_connectors": self._quiet(), "items": items,
+                "duties": self._duty_list(now), "colleagues": self._colleagues(now),
                 "done_in_the_last_day": done,
                 "rules": [dict(r) for r in self.db.execute("SELECT id, text FROM rules WHERE active=1 ORDER BY id")]}
 
     def do_start(self, who):
         """What a member reads first in every run: the news, the rules, and what waits on them."""
+        self._called(who)
         last = self.db.execute("SELECT log_id FROM seen WHERE member=?", (who,)).fetchone()
         rows = self.db.execute("SELECT * FROM log WHERE id>? AND member!=? ORDER BY id LIMIT 200",
                                (last[0] if last else 0, who)).fetchall()
@@ -851,7 +863,13 @@ class Team:
             "objections_to_yours": [dict(r) for r in objected],
             "offered_to_you": [i for i in board["items"] if i["offered_to"] == who],
             "nobody_has_these": [i for i in board["items"] if self._waits_unseen(who, i, now)],
+            "duties_due": self._duties_due(who, now),
+            "proposed_duties": self._to_accept(who, now),
             "yours": [i for i in board["items"] if i["owner"] == who]}, "news": news,
+            "your_duties": [{**d, "what": self._row("duties", d["id"])["what"]} for d in board["duties"] if d["owner"] == who],
+            "who_does_what": [f"{d['id']}. {d['title']}: {d['owner']}, stand-in {d['standin']}"
+                              + (f" ({d['status']})" if d["status"] != "looked after" else "") for d in board["duties"]],
+            "colleagues": {name: said for name, said in board["colleagues"].items() if name != who},
             "others_are_doing": [f"{i['owner']}: {i['title']} ({i['step'] + '; ' if 'step' in i else ''}next: {i['next']})"
                                  for i in board["items"] if i["owner"] not in (None, who)]}
 
@@ -860,10 +878,11 @@ class Team:
         top = self.db.execute("SELECT MAX(id) FROM log").fetchone()[0] or 0
         self.db.execute("""INSERT INTO seen VALUES (?,?) ON CONFLICT(member) DO UPDATE
                            SET log_id=MAX(log_id, excluded.log_id)""", (who, min(int(read_up_to), top)))
+        self._ran(who)
         return {}
 
-    READS = ("board", "start", "finish", "outbox", "sent", "log")
-    RELAY = ("heard", "answered", "drop_rule", "pause", "add")
+    READS = ("board", "start", "finish", "failed", "outbox", "sent", "log")
+    RELAY = ("heard", "answered", "drop_rule", "drop_duty", "pause", "add")
     CARRIES = ("add", "outside_note", "outside_close", "outside_log")
 
     def handle(self, who: str, verb: str, args: dict) -> dict:
@@ -911,7 +930,7 @@ def load_settings(path: Path) -> dict:
     uids = [m["uid"] for m in settings["members"].values()]
     if len(set(uids)) != len(uids):
         raise Refused("two members share an account, so the board cannot tell them apart")
-    roles(settings["members"])
+    duties.declared(settings.get("duties", []), roles(settings["members"])[2])
     return settings
 
 
