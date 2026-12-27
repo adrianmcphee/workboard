@@ -137,6 +137,20 @@ class Work(Board):
         self.assertEqual(self.do("fix", "start")["waiting_on_you"]["offered_to_you"][0]["next"],
                          "a test and a fix for release 1.2")
 
+    def test_a_colleague_adds_what_they_saw_and_the_work_stays_with_its_owner(self) -> None:
+        item = self.do("watch", "add", kind="incident", title="Photos are slow")["item"]
+        self.do("watch", "take", item=item, next="read the figures")
+        self.do("watch", "start")
+        before = self.do("watch", "board")["items"]
+        self.do("growth", "note", item=item, text="the website is slow too since 19:00")
+        self.assertEqual(self.do("watch", "board")["items"], before)
+        self.assertIn("the website is slow too since 19:00", str(self.do("watch", "start")["news"]))
+        with self.assertRaisesRegex(team.Refused, "not yours"):
+            self.do("growth", "note", item=item, text="x", next="I decide what comes next")
+        self.do("watch", "done", item=item, evidence="fast again")
+        with self.assertRaisesRegex(team.Refused, "is done"):
+            self.do("growth", "note", item=item, text="still slow")
+
     def test_what_was_offered_to_you_or_to_nobody_is_passed_on_without_taking_it(self) -> None:
         item = self.do("watch", "add", kind="gap", title="Nobody reads the reviews")["item"]
         self.do("watch", "hand", item=item, to="growth", need="look at them")

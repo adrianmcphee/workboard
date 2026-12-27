@@ -297,9 +297,13 @@ class Team(duties.Duties):
         return {"item": item}
 
     def do_note(self, who, item, text, next=None, outside=None):
-        row = self._own(who, item)
-        lease = None if row["state"] == "waiting" else self.clock() + self.lease_s
-        self._change(item, next=next or row["next"], lease_until=lease)
+        row = self._row("items", item)
+        if row["state"] == "done":
+            raise Refused(f"item {item} is done")
+        if row["owner"] == who or next:  # a colleague adds what they saw; the next step and the lease are the owner's
+            self._own(who, item)
+            lease = None if row["state"] == "waiting" else self.clock() + self.lease_s
+            self._change(item, next=next or row["next"], lease_until=lease)
         self._log(who, "note", f"item {item}", self._text(text, "a note"), outside)
         return {"item": item}
 
