@@ -46,6 +46,16 @@ MAX_REF = 200
 COVERED = "already covers"        # in the refusal of a second open item for one ref; a connector reads it
 CLOSED_BEFORE = "was closed before"  # in the refusal of a record a connector raises again without saying it came back
 KEPT = "Its record was closed outside; the finding keeps its checks."  # the news when a connector reports such a closure
+# What a connector may write in an hour by default (`connector_hourly_writes`). The number follows from the Move
+# Big Rocks connector with its own defaults: a round a minute is 60 rounds an hour, and a round adds at most 5
+# items (`max_new`), so it adds at most 300 an hour. Everything else it writes is about an item that is there
+# already: in one round at most one line of news or one close for an item, one line with its alert names once,
+# and one line when the team closed it. Records change far less often than once a round, so room for one such
+# line for every item it can add, 300 more, keeps a healthy connector clear of the limit. A connector that
+# repeats itself is still stopped: one that writes 20 lines in every round after 30 rounds, one that writes
+# 50 after 12. A connector that reaches the limit loses nothing: the board refuses, its round fails, and it
+# says the same again later.
+CONNECTOR_HOURLY_WRITES = 600
 # What an open finding waits for at each step, said to a member who tried something else.
 WAITS = {"check": "has not been checked yet; validate or refute it first",
          "fix": "is validated and waits for a fix; take it, build from the spec, then use done",
@@ -147,7 +157,7 @@ class Team:
         if self.person in self.members:
             raise Refused("the person cannot also be a member")
         self.connectors, self.workers, self.checkers = roles(self.members)
-        self.connector_writes = int(settings.get("connector_hourly_writes", 600))
+        self.connector_writes = int(settings.get("connector_hourly_writes", CONNECTOR_HOURLY_WRITES))
         self.quiet_s = float(settings.get("connector_quiet_minutes", 15)) * 60
         self.length = int(settings.get("message_length", 400))
         self.open_questions = int(settings.get("open_questions", 3))

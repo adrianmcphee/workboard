@@ -1,7 +1,8 @@
 """A stand-in for the `mbr` command-line tool, for tests. Standard library only, and no clock: it is deterministic.
 
 It serves the shapes the real tool returns with `--json` from a world file, which it also changes: a note that is
-written is added to its case and raises the case's revision. Every invocation is appended to `calls.jsonl` next to
+written is added to its case and raises the case's revision. The world's `signals` hold, for an incident's
+identifier, the alerts that `incidents show` gives as its evidence. Every invocation is appended to `calls.jsonl` next to
 the world file, with its argument list, the NAMES of its environment variables and what it found in `--input-file`.
 
 The world's `faults` tell it to misbehave:
@@ -156,7 +157,7 @@ def shown(world: dict, call: str, group: str, words: list[str], workspace: str) 
         raise refused(call, "not_found", "not found", 404)
     if group == "incidents":
         return {"contract": "operational-health/v1", "workspaceId": workspace, "incident": found,
-                "evidence": {"signals": {"items": []}, "projections": {"items": []}}}
+                "evidence": {"signals": {"items": world.get("signals", {}).get(found["id"], [])}, "projections": {"items": []}}}
     if group == "issues":
         return {"contract": "error-tracking/v1", "workspaceId": workspace,
                 "evidence": {"issue": found, "latestEvent": {"exceptions": [{"type": "Boom", "value": "kaboom", "frames": []}]}}}

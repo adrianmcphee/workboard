@@ -51,12 +51,17 @@ LIMIT = 8192          # bytes of a note or a reason: the bound Move Big Rocks it
 MAX_OUTSIDE = 4000    # characters of a stranger's text kept with an item
 MAX_OUTPUT = 16 * 1024 * 1024
 MAX_PAGES = 50        # pages of 100 in one list; more is a list the connector does not act on
-MAX_SHOWS = 40        # single records read in one round
+MAX_SHOWS = 40        # single records read in one round, the alerts of an incident among them
+MAX_ALERTS = 12       # alert names kept of one incident
+MAX_TITLE = 200       # characters of an item's title: the bound the board itself sets
 MAX_TOKEN = 8192
 MASK = "[masked]"
 CUT = "\n[cut by Workboard: the rest is on the team board]"
 STILL_FIRING = "\nThe signal was still firing when this was proposed."
 GONE = "Move Big Rocks no longer shows this record. The item stays open until a member closes it."
+UNNAMED = "Its alert names could not be read; they follow as news when they can."
+NAMED_LATER = "Move Big Rocks: the alert names of this incident, read now. "
+STAYS = " The signal still fires, so the item stays open."
 ASKED = "Move Big Rocks was asked to resolve the case. A person approves that there."
 BACK = "Move Big Rocks answers again. Close this item when nothing was missed."
 DOWN = {"auth": "Move Big Rocks refuses the connector's credential or its permissions. Until that is put right, nothing "
@@ -304,7 +309,7 @@ def incident(raw: object, prefix: str) -> Record | None:
     case_id = raw.get("caseId") if isinstance(raw.get("caseId"), str) and UUID.fullmatch(raw["caseId"]) else ""
     created = plain(raw.get("createdAt"))
     return Record("incident", raw["id"], f"{prefix}:incident:{raw['id']}", status, signal_, severity, created,
-                  f"Incident: {where} {part}, {severity}, {signal_}",
+                  f"Incident: {where} {part}, {severity}, {signal_}"[:MAX_TITLE],
                   f"Move Big Rocks incident in {where}, component {part}. Severity {severity}, signal {signal_}, "
                   f"case status {status or 'none'}. Created {created}.", "", case_id)
 
@@ -345,15 +350,89 @@ def parse_ref(ref: object, prefix: str) -> tuple[str, str] | None:
     return None
 
 
+# -- alerts: what an incident is about, for members who cannot look in Move Big Rocks themselves
+
+@dataclasses.dataclass(frozen=True)
+class Alerts:
+    """The alerts of one incident: each name once with its status, and how many more there are that are not named."""
+    named: tuple[tuple[str, str], ...]
+    more: int
+
+
+def alerts(shown: object) -> Alerts:
+    """The alerts of an incident, from what `incidents show` printed: what fires first, then by name.
+
+    Only the name and the status of a signal are kept, and a name only when it is a plain word that passes
+    `plain` unchanged: it is shown whole or not at all, and one that looks private is not shown. A fingerprint,
+    a label, an annotation or any other text of a signal is never kept."""
+    evidence = shown.get("evidence") if isinstance(shown, dict) else None
+    signals = evidence.get("signals") if isinstance(evidence, dict) else None
+    items = signals.get("items") if isinstance(signals, dict) else None
+    if not isinstance(items, list):
+        raise Failure("contract")
+    states: dict[str, set[str]] = {}
+    odd: set[str] = set()
+    for item in items:
+        name = item.get("alertName") if isinstance(item, dict) else None
+        if isinstance(name, str) and WORD.fullmatch(name) and plain(name, 64) == name:  # 64 is the length of a word
+            states.setdefault(name, set()).add(plain(item.get("status"), 20))
+        else:
+            odd.add(name if isinstance(name, str) else "")
+    named = sorted(((name, "firing" if "firing" in found else min(found)) for name, found in states.items()),
+                   key=lambda pair: (pair[1] != "firing", pair[0]))
+    return Alerts(tuple(named[:MAX_ALERTS]), max(0, len(named) - MAX_ALERTS) + len(odd))
+
+
+def alert_words(found: Alerts) -> str:
+    """One sentence that lists every kept alert with its status."""
+    listed = ", ".join(f"{name} is {status}" for name, status in found.named)
+    if not listed:
+        return f"Alerts with a name that cannot be shown here: {found.more}." if found.more else "Move Big Rocks lists no alerts for it."
+    return f"Alerts: {listed}{f', and {found.more} more' if found.more else ''}."
+
+
+def firing_words(found: Alerts | None) -> str:
+    """The alerts that fire now, for the news that a signal fires. Nothing when they are not known."""
+    names = [name for name, status in found.named if status == "firing"] if found else []
+    return f" Firing now: {', '.join(names)}." if names else ""
+
+
+def with_alerts(record: Record, found: Alerts | None) -> Record:
+    """An incident as it goes on the board: its title names up to three alerts and its details list them all.
+
+    `found` is nothing when the alerts could not be read, and the details say so. The title takes as many of
+    the three names as fit in the board's limit, and says how many alerts there are besides."""
+    if found is None:
+        return dataclasses.replace(record, details=f"{record.details} {UNNAMED}")
+    names, title = [name for name, _ in found.named], record.title
+    for count in range(min(3, len(names)), 0, -1):
+        rest = len(names) - count + found.more
+        wider = f"{record.title}: {', '.join(names[:count])}{f' and {rest} more' if rest else ''}"
+        if len(wider) <= MAX_TITLE:
+            title = wider
+            break
+    return dataclasses.replace(record, title=title, details=f"{record.details} {alert_words(found)}")
+
+
 # -- decisions: what a round does with what it read
 
+def case_closed(snap: dict) -> bool:
+    """Whether the case itself is resolved or closed, whatever its signal does."""
+    return snap.get("status") in ("resolved", "closed")
+
+
 def is_closed(kind: str, snap: dict) -> bool:
-    """Closed where the record lives. Only an explicit status says so, never that a record is missing from a list."""
-    return snap.get("status") in (("resolved",) if kind == "issue" else ("resolved", "closed"))
+    """Closed where the record lives. Only an explicit status says so, never that a record is missing from a list.
+
+    An incident is closed only when its case is resolved or closed and its signal does not fire: a signal that
+    fires on a resolved case is not over."""
+    if kind == "issue":
+        return snap.get("status") == "resolved"
+    return case_closed(snap) and not (kind == "incident" and snap.get("signal") == "firing")
 
 
 def is_active(kind: str, snap: dict, settings: Settings) -> bool:
-    """Worth an item when none is open: an incident whose case is not closed, a case or an issue that is asked for."""
+    """Worth an item when none is open: an incident that is not closed, a case or an issue that is asked for."""
     if kind == "incident":
         return not is_closed(kind, snap)
     if kind == "issue":
@@ -364,7 +443,7 @@ def is_active(kind: str, snap: dict, settings: Settings) -> bool:
 def is_again(kind: str, was: dict, now: dict, settings: Settings) -> bool:
     """The record came back: a signal fires again, a closed case is open again, an issue is unresolved again."""
     if kind == "incident":
-        return (was.get("signal") != "firing" and now["signal"] == "firing") or is_closed(kind, was)
+        return (was.get("signal") != "firing" and now["signal"] == "firing") or (case_closed(was) and not case_closed(now))
     return not is_active(kind, was, settings)
 
 
@@ -384,6 +463,7 @@ class Plan:
     note: list[tuple[Record, str]] = dataclasses.field(default_factory=list)
     close: list[tuple[Record, str]] = dataclasses.field(default_factory=list)
     remember: dict[str, dict] = dataclasses.field(default_factory=dict)  # seen, and nothing to do about it
+    fires: set[str] = dataclasses.field(default_factory=set)  # noted incidents whose signal went to firing: the news names the alerts
     backlog: dict | None = None  # the issues that were there at the first run: count, levels, known
     later: int = 0               # new records left for a next round by max_new
 
@@ -396,9 +476,11 @@ def differs(was: dict, now: dict) -> bool:
 def remembered(kind: str, was: dict | None, now: dict, **marks: object) -> dict:
     """What is kept of a record that was read as `now`: its facts, and the marks that still hold.
 
-    `kept` is the number of the finding the board kept open when it was told that the record is closed. It holds
-    while the record stays closed, so the same closure is told once. A record that was read is not gone."""
-    keep = {"kept": was["kept"]} if was and "kept" in was and is_closed(kind, now) else {}
+    `named` says whether the item of an incident was told its alert names. `kept` is the number of the finding
+    the board kept open when it was told that the record is closed. It holds while the record stays closed, so
+    the same closure is told once. A record that was read is not gone."""
+    was = was or {}
+    keep = {key: was[key] for key in ("named", "kept") if key in was and (key == "named" or is_closed(kind, now))}
     return {**keep, **now, **marks}
 
 
@@ -407,14 +489,20 @@ def _with_item(plan: Plan, record: Record, was: dict | None, item: int) -> None:
 
     The board keeps a finding open when it is told of the closure. Once this item was told, the same closed
     record does not ask again."""
-    now, what = record.snapshot(), {"incident": "case of this incident", "issue": "issue", "case": "case"}[record.kind]
+    now = record.snapshot()
+    what = {"incident": f"case of this incident is {now['status']} there and its signal is {now['signal']}",
+            "issue": f"issue is {now['status']} there", "case": f"case is {now['status']} there"}[record.kind]
     closed = is_closed(record.kind, now)
     if closed and not (was is not None and was.get("kept") == item):
-        plan.close.append((record, f"Move Big Rocks: the {what} is {now['status']} there. Closed from outside, not by the team."))
+        plan.close.append((record, f"Move Big Rocks: the {what}. Closed from outside, not by the team."))
     elif was is None:
         plan.remember[record.ref] = now
     elif not closed and (changed := changes(record.kind, was, now)):
-        plan.note.append((record, f"Move Big Rocks: {'; '.join(changed)}. This is news from outside, not a check."))
+        incident_ = record.kind == "incident"
+        stays = STAYS if incident_ and case_closed(now) and not case_closed(was) else ""  # resolved there while it fires
+        plan.note.append((record, f"Move Big Rocks: {'; '.join(changed)}. This is news from outside, not a check.{stays}"))
+        if incident_ and was.get("signal") != "firing" and now["signal"] == "firing":
+            plan.fires.add(record.ref)
     elif differs(was, now):
         plan.remember[record.ref] = now
 
@@ -425,7 +513,8 @@ def decide(read: dict[str, list[Record]], seen: dict[str, dict], open_refs: dict
 
     `seen` is what was remembered of each record, `open_refs` the refs with an open item and the number of that
     item. A record becomes an item when it is active, has no open item, and is new or came back. A kind that is
-    not in `read` is left alone."""
+    not in `read` is left alone. What is new comes in this order: a signal that fires, then the most severe,
+    then the oldest, then by ref."""
     plan, fresh = Plan(), []
     counting = "issue" in read and not baselined
     if counting:
@@ -444,7 +533,7 @@ def decide(read: dict[str, list[Record]], seen: dict[str, dict], open_refs: dict
                 fresh.append(record)
             elif was is None or differs(was, now):
                 plan.remember[record.ref] = now
-    fresh.sort(key=lambda record: (RANK.get(record.severity, 3), record.created, record.ref))
+    fresh.sort(key=lambda record: (record.signal != "firing", RANK.get(record.severity, 3), record.created, record.ref))
     plan.add, plan.later = fresh[:settings.max_new], max(0, len(fresh) - settings.max_new)
     return plan
 
@@ -625,6 +714,10 @@ class Tool:
             return out["evidence"].get("issue") if isinstance(out.get("evidence"), dict) else None
         return out
 
+    def alerts(self, id_: str) -> Alerts:
+        """The alerts of one incident, read with `incidents show`."""
+        return alerts(self.call(["incidents", "show", id_, "--workspace", self.settings.workspace, "--json"]))
+
     def operation(self, action: str, body: dict) -> dict:
         """`operations prepare` or `operations propose` of a note or a resolve. The body goes through a file
         that only this account can read and that is removed afterwards."""
@@ -706,12 +799,15 @@ class Connector:
         self.why = ""                 # more about a failed round, for the journal: a refusal of the board in its own
                                       # words, or the kind and the place of a mistake in the connector itself
         self._open: dict[str, int] = {}  # the refs with an open item and its number, as the board said this round
+        self._shows = 0                  # single records read this round, of the MAX_SHOWS a round may read
+        self._names: dict[str, Alerts | None] = {}  # the alerts of each incident that was asked about this round
+        self._unread = False             # an alert read failed this round, so the others wait for the next
 
     # ---- small pieces
 
     def _begin(self) -> None:
         self.summary = {"ok": True, "failures": [], "added": [], "noted": [], "closed": [], "written": [], "later": 0}
-        self.why, self._open = "", {}
+        self.why, self._open, self._shows, self._names, self._unread = "", {}, 0, {}, False
         try:
             self.tool = Tool(self.settings, read_token(self.settings.token_file), self._run)
         except Unusable:
@@ -779,6 +875,8 @@ class Connector:
         read, gone = self._read(open_refs)
         plan = decide(read, self.state["seen"], open_refs, self.settings, self.state["baselined"])
         self._inward(plan, gone, open_refs)
+        if "incident" in read:  # when the list of incidents failed, their alerts are not asked for either
+            self._name_later(open_refs)
         self.state.update(open=sorted((set(open_refs) | set(self.summary["added"])) - set(self.summary["closed"])),
                           turn=self.state["turn"] + 1)
         self._save()
@@ -842,6 +940,7 @@ class Connector:
         gone: list[str] = []
         for ref in (wanted[first:] + wanted[:first])[:MAX_SHOWS]:
             kind, id_ = parse_ref(ref, prefix)
+            self._shows += 1
             try:
                 record = self._shown(kind, id_)
             except Failure as failure:
@@ -878,6 +977,22 @@ class Connector:
         self.summary["added"].append(item["ref"])
         return "added"
 
+    def _alerts(self, id_: str) -> Alerts | None:
+        """The alerts of an incident, asked once a round. Nothing when the read failed, when another alert read
+        failed before it this round, or when the round has no single read left: the names then follow as news
+        in a later round, and what has to be said about the incident is said without them."""
+        if id_ not in self._names:
+            found = None
+            if not self._unread and self._shows < MAX_SHOWS:
+                self._shows += 1
+                try:
+                    found = self.tool.alerts(id_)
+                except Failure as failure:
+                    self._failed(failure)
+                    self._unread = True
+            self._names[id_] = found
+        return self._names[id_]
+
     def _inward(self, plan: Plan, gone: list[str], open_refs: dict[str, int]) -> None:
         seen = self.state["seen"]
         for ref, now in plan.remember.items():
@@ -885,19 +1000,46 @@ class Connector:
         for record, reason in plan.close:
             self._close(record, reason, open_refs[record.ref])
         for record, text in plan.note:
-            if self._tell("outside_note", ref=record.ref, text=text) is not None:
-                self._remember(record)
-                self.summary["noted"].append(record.ref)
+            self._news(record, text, record.ref in plan.fires)
         for ref in gone:
             self._gone(ref, ref in open_refs)
         for record in plan.add:
-            to = (getattr(self.settings, SECTION[record.kind]) or {}).get("to")
-            if self._add(record.ref in seen, kind=KIND[record.kind], title=record.title, details=record.details,
-                         ref=record.ref, outside=record.outside, to=to):
-                seen[record.ref] = record.snapshot()
+            self._bring(record)
         self.summary["later"] = plan.later
         if plan.backlog is not None:
             self._backlog(plan.backlog)
+
+    def _news(self, record: Record, text: str, fires: bool) -> None:
+        """A change of a record with an open item. When a signal went to firing, the news names what fires now.
+        That does not stand for the list of all its alerts, which an item that was not told them still gets."""
+        fire = firing_words(self._alerts(record.id)) if fires else ""
+        if self._tell("outside_note", ref=record.ref, text=text + fire) is not None:
+            self._remember(record)
+            self.summary["noted"].append(record.ref)
+
+    def _bring(self, record: Record) -> None:
+        """A record becomes an item. An incident says which alerts it is about, and it is never held back for
+        them: when they cannot be read, the item says so and `named` stays false until a later round told them."""
+        marks: dict = {}
+        if record.kind == "incident":
+            found = self._alerts(record.id)
+            record, marks = with_alerts(record, found), {"named": found is not None}
+        to = (getattr(self.settings, SECTION[record.kind]) or {}).get("to")
+        did = self._add(record.ref in self.state["seen"], kind=KIND[record.kind], title=record.title, details=record.details,
+                        ref=record.ref, outside=record.outside, to=to)
+        if did:
+            self.state["seen"][record.ref] = {**record.snapshot(), **(marks if did == "added" else {})}
+
+    def _name_later(self, open_refs: dict[str, int]) -> None:
+        """Open incident items that were not told their alert names get them once, as news."""
+        for ref in sorted(open_refs):
+            named, snap = parse_ref(ref, self.state["prefix"]), self.state["seen"].get(ref)
+            if not named or named[0] != "incident" or not snap or snap.get("named") or snap.get("gone") or ref in self.summary["closed"]:
+                continue
+            found = self._alerts(named[1])
+            if found is not None and self._tell("outside_note", ref=ref, text=NAMED_LATER + alert_words(found)) is not None:
+                snap["named"] = True
+                self.summary["noted"].append(ref)
 
     def _close(self, record: Record, reason: str, item: int) -> None:
         """Say that the record was closed where it lives. The board closes the item, or keeps it when it is a
@@ -953,7 +1095,8 @@ class Connector:
 
     def _carry(self, entry: dict) -> None:
         """One log entry: a note on the case for a step that is written back, and a proposal to resolve the
-        case when the step closed the item. An item linked to an issue, or to no case, is passed over."""
+        case when the step closed the item and the case is not resolved or closed already. An item linked to
+        an issue, or to no case, is passed over."""
         named = parse_ref(entry["ref"], self.state["prefix"])
         note = entry["action"] in self.settings.write_back
         resolve = self.settings.propose_resolve and entry["action"] in CLOSES
@@ -969,7 +1112,7 @@ class Connector:
         if note and "note" not in writing["done"]:
             self._deliver("note", "case.note", {"case_id": case_id, "body": note_text(entry)}, key)
         snap = self.state["seen"].get(entry["ref"], {})
-        if resolve and "resolve" not in writing["done"] and not is_closed(named[0], snap):
+        if resolve and "resolve" not in writing["done"] and not case_closed(snap):  # the case itself, whatever its signal does
             reason = resolve_reason(entry, snap.get("signal") == "firing")
             if self._deliver("resolve", "case.resolve", {"case_id": case_id, "override_reason": reason}, f"{key}-resolve") == "exists":
                 writing["done"].append("told")
@@ -1070,8 +1213,9 @@ class Connector:
         except Failure as failure:
             self._failed(failure)
             plan, gone, open_refs = Plan(), [], {}
+        titled = [with_alerts(r, self._alerts(r.id)) if r.kind == "incident" else r for r in plan.add]  # a read, as a round does
         add = [{"ref": r.ref, "kind": KIND[r.kind], "title": r.title, "to": (getattr(self.settings, SECTION[r.kind]) or {}).get("to"),
-                "with_text_from_outside": bool(r.outside)} for r in plan.add]
+                "with_text_from_outside": bool(r.outside)} for r in titled]
         if plan.backlog and plan.backlog["count"]:
             add.append({"ref": f"{self.state['prefix']}:issues:backlog", "kind": "chore", "title": backlog_item(plan.backlog)[0],
                         "to": (self.settings.issues or {}).get("to"), "with_text_from_outside": False})
