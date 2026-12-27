@@ -631,6 +631,8 @@ One member cannot fill both sides of either check under any verb: a finding cann
 
 **Updates are agreed before you see them.** A draft is posted when a second member has checked it. An objection holds it until the author revises it. If they still disagree when `review_minutes` runs out, you get the update with the objection beside it. `urgent=yes` posts at once, marked as unchecked, and the check follows as a second message.
 
+**An incident that nobody has is shown to everyone at once.** One that was offered to a member and left alone is shown to the others after `incident_minutes` (10). A question that waits a day (`remind_hours`) is repeated once, and `unask question= reason=` takes one back.
+
 **What you say has an effect.** One member answers; if you addressed someone, that member goes first. A request becomes an item with an owner. Messages are short (`message_length`, 400 characters). A correction becomes a rule that every member reads at the start of every run until you drop it. A member may disagree with you once on a subject, with a reason, and then does what you decided.
 
 The relay uses `heard`, `answered`, `pause`, `drop_rule`, `outbox`, `sent` and `log`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.

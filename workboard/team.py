@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS rules (
 CREATE TABLE IF NOT EXISTS questions (
   id INTEGER PRIMARY KEY, item INTEGER NOT NULL REFERENCES items(id), member TEXT NOT NULL, text TEXT NOT NULL,
   options TEXT NOT NULL, answer TEXT, at REAL NOT NULL, answered_at REAL);
+CREATE TABLE IF NOT EXISTS reminders (question INTEGER PRIMARY KEY REFERENCES questions(id), at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS posts (
   id INTEGER PRIMARY KEY, member TEXT NOT NULL, text TEXT NOT NULL, urgent INTEGER NOT NULL,
@@ -164,6 +165,8 @@ class Team:
         self.lease_s = float(settings.get("lease_minutes", 60)) * 60
         self.review_s = float(settings.get("review_minutes", 10)) * 60
         self.unowned_s = float(settings.get("unowned_minutes", 30)) * 60
+        self.incident_s = float(settings.get("incident_minutes", 10)) * 60
+        self.remind_s = float(settings.get("remind_hours", 24)) * 3600
         self.daily_updates = int(settings.get("daily_updates", 6))
         self.hourly_writes = int(settings.get("hourly_writes", 60))
         self.hourly_urgent = int(settings.get("hourly_urgent", 4))
@@ -455,11 +458,14 @@ class Team:
                 row["closed_outside"], row["step"] = closed["connector"], f"closed outside ({closed['connector']})"
 
     def _waits_unseen(self, who: str, i: dict, now: float) -> bool:
-        """Work nobody is moving that `who` may pick up. A finding that needs a second member and was offered to nobody is shown at once."""
+        """Work nobody is moving that `who` may pick up. What was offered to nobody is shown at once when it cannot wait: a
+        finding that needs a second member, and an incident. An incident somebody was offered and left is shown sooner."""
         step, barred = self._step(i.get("finding"))
         if i["owner"] or i["offered_to"] == who or barred == who or (step in ("check", "confirm") and who not in self.checkers):
             return False
-        return now - i["updated_at"] >= self.unowned_s or (step in ("check", "confirm") and not i["offered_to"])
+        if not i["offered_to"] and (step in ("check", "confirm") or i["kind"] == "incident"):
+            return True
+        return now - i["updated_at"] >= (self.incident_s if i["kind"] == "incident" else self.unowned_s)
 
     def do_ask(self, who, item, question, options, different=None):
         """Put a choice to the person. The item waits, and does not lapse, until they answer."""
@@ -502,6 +508,27 @@ class Team:
                          lease_until=self.clock() + self.lease_s)
         self._log(self.person, "chose", f"item {row['item']}", answer)
         return {"item": row["item"]}
+
+    def do_unask(self, who, question, reason):
+        """A question that no longer needs an answer makes room for another. The person hears that it is gone."""
+        row = self._row("questions", question)
+        if row["answer"]:
+            raise Refused(f"question {question} was already answered: {row['answer']}")
+        self._own(who, row["item"])
+        reason = self._public(reason, "the reason", 200)
+        self.db.execute("UPDATE questions SET answer=?, answered_at=? WHERE id=?", (f"withdrawn: {reason}", self.clock(), question))
+        self._change(row["item"], state="doing", lease_until=self.clock() + self.lease_s)
+        self._post(who, f"Question {question} needs no answer now: {reason}", f"question {question}")
+        self._log(who, "unask", f"item {row['item']}", reason)
+        return {"item": row["item"]}
+
+    def _remind(self, now: float) -> None:
+        """One reminder for a question that waits a day. After that it waits without a sound."""
+        for q in self.db.execute("""SELECT * FROM questions WHERE answer IS NULL AND at<=? AND id NOT IN
+                                    (SELECT question FROM reminders)""", (now - self.remind_s,)).fetchall():
+            self.db.execute("INSERT INTO reminders VALUES (?,?)", (q["id"], now))
+            self._post(q["member"], f"This still waits for you: {q['text']}\n"
+                       + "\n".join(f"{n}. {c}" for n, c in enumerate(json.loads(q["options"]), 1)), f"question {q['id']}")
 
     # -- updates: what the team agrees to tell the person
 
@@ -576,8 +603,9 @@ class Team:
         self._log(row["author"], "post", f"update {row['id']}", footer)
 
     def settle(self) -> None:
-        """Post what is agreed or out of time, and free work nobody is moving."""
+        """Post what is agreed or out of time, free work nobody is moving, and repeat a question that waits a day."""
         now = self.clock()
+        self._remind(now)
         for row in self.db.execute("SELECT * FROM updates WHERE state='draft'").fetchall():
             views = self.db.execute("SELECT * FROM views WHERE update_id=? AND revision=? ORDER BY at",
                                     (row["id"], row["revision"])).fetchall()

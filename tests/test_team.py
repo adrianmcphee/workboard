@@ -157,7 +157,7 @@ class Work(Board):
         self.now += 86400
         with self.assertRaisesRegex(Refused, "watch has item 1"):
             self.do("fix", "take", item=1, next="mine")
-        self.assertEqual(self.posts(), ["watch: Go back or wait?\n1. Go back\n2. Wait 40 minutes"])
+        self.assertEqual(self.posts()[0], "watch: Go back or wait?\n1. Go back\n2. Wait 40 minutes")
         with self.assertRaisesRegex(Refused, "only the relay"):
             self.do("watch", "answered", question=1, choice=1)
         self.do("gate", "answered", question=1, choice=1)
@@ -192,6 +192,42 @@ class Work(Board):
         self.assertTrue(self.do("watch", "start")["paused"])
         self.do("gate", "pause", on="no")
         self.do("watch", "add", kind="chore", title="x")
+
+
+class Urgent(Board):
+    more = {"desk": {"uid": 4, "checks": False}}
+
+    def waits(self, who: str, what: str) -> list[dict]:
+        return self.do(who, "start")["waiting_on_you"][what]
+
+    def test_an_incident_offered_to_nobody_is_shown_to_all_at_once(self) -> None:
+        item = self.do("desk", "add", kind="incident", title="The site is down")["item"]
+        self.assertEqual([i["id"] for i in self.waits("watch", "nobody_has_these")], [item])
+
+    def test_an_incident_its_member_left_is_shown_after_ten_minutes(self) -> None:
+        item = self.do("desk", "add", kind="incident", title="The site is down", to="watch")["item"]
+        self.now += 9 * 60
+        self.assertEqual(self.waits("fix", "nobody_has_these"), [])
+        self.now += 60
+        self.assertEqual([i["id"] for i in self.waits("fix", "nobody_has_these")], [item])
+
+    def test_a_question_is_reminded_of_once_and_can_be_taken_back(self) -> None:
+        item = self.do("fix", "add", kind="fix", title="x")["item"]
+        self.do("fix", "take", item=item, next="ask")
+        question = self.do("fix", "ask", item=item, question="Now or later?", options="Now | Later")["question"]
+        self.now += 23 * 3600
+        self.do("gate", "board")
+        self.assertEqual(len(self.posts()), 1)
+        self.now += 80 * 3600
+        self.do("gate", "board")
+        self.assertEqual(self.posts()[1:], ["fix: This still waits for you: Now or later?\n1. Now\n2. Later"])
+        with self.assertRaisesRegex(Refused, "is not yours"):
+            self.do("watch", "unask", question=question, reason="x")
+        self.do("fix", "unask", question=question, reason="it is solved")
+        self.assertEqual(self.posts()[2:], [f"fix: Question {question} needs no answer now: it is solved"])
+        self.assertEqual(self.item(item)["state"], "doing")
+        with self.assertRaisesRegex(Refused, "already answered"):
+            self.do("gate", "answered", question=question, choice=1)
 
 
 class Updates(Board):
@@ -681,7 +717,8 @@ class Connector(Board):
             ("withdraw", {"update": update, "reason": "x"}), ("pick", {"feedback": said}),
             ("respond", {"feedback": said, "how": "answer", "text": "x"}), ("heard", {"text": "yes, approved"}),
             ("answered", {"question": 1, "choice": 1}), ("drop_rule", {"rule": 1}), ("pause", {"on": "yes"}),
-            ("log", {}), ("outbox", {}), ("sent", {"post": 1}), ("board", {}), ("start", {}), ("finish", {"read_up_to": 1}))
+            ("log", {}), ("outbox", {}), ("sent", {"post": 1}), ("board", {}), ("start", {}), ("finish", {"read_up_to": 1}),
+            ("unask", {"question": 1, "reason": "x"}))
         for verb, args in refused:
             with self.subTest(verb), self.assertRaisesRegex(Refused, "mbr is a connector: it carries facts"):
                 self.do("mbr", verb, **args)
