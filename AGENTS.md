@@ -158,7 +158,7 @@ workboard/            the package; the `workboard` command is workboard.cli:main
   audits.py           audits of a build: audit jobs and their leases, findings, triage, fix reconciliation, reports
   interventions.py    the decisions shown to a person, with the command that takes each
   activity.py         foreground job tracking and local session messages
-  team.py             the team board: a Unix-socket server, work items, agreed updates and feedback; own database
+  team.py             the team board: a Unix-socket server, work items, findings and their four-eyes checks, agreed updates and feedback; own database
   directives.py       scoped operator directives and tracked active compiles
   movecheck.py        `workboard move-check` and `move-archive`: audit and archive local work before moving machines
   control.py          starts, resizes and stops workers; the closed list of dashboard operations
@@ -187,6 +187,7 @@ Keep all of these. A change that needs to break one needs the user's agreement f
 14. **The audit checkout stays at its commit.** An agent's change to it is saved as a patch in the job's evidence and undone before the job is judged.
 15. **The compile queue only decides when and where a command starts.** The shim checks active directives, waits for a slot (optionally checking out a scratch-index snapshot in the slot's warm directory when `warm = true`), and `exec`s the real tool with the same arguments, so process IDs, signals and exit codes are the tool's own. A logging or database read failure never affects a normal build, and the release watcher holds neither the slot nor the build's pipes.
 16. **The team board trusts the kernel, not the caller.** A member is the account at the other end of the socket (`peer_uid`), never a name in a request. Only the relay records what the person said. Text from outside is stored apart, marked, and withheld from members not allowed to read it. The log is append-only.
+17. **A team-board finding passes two four-eyes checks.** An item of kind `finding` (not an audit finding) is built only after a member other than its finder checked it at the source (`validate`), and is closed only by a member other than the one who fixed it (`confirm`), or by a member other than its finder who refutes it. The board decides both from the proven account at the socket. No verb lets one member fill both sides of either check, and each step leaves one log entry.
 
 ### Making a change
 

@@ -237,6 +237,239 @@ class Feedback(Board):
             self.do("gate", "agree", update=1, checked="x")
 
 
+class Findings(Board):
+    """Four eyes, twice: the finder never validates their finding and the fixer never confirms their fix."""
+
+    def found(self, **more) -> int:
+        return self.do("watch", "add", kind="finding", title="A saved garden is empty after a restart",
+                       details="3 of 3 tries on build 412; steps in case 88",
+                       impact="the garden they drew is gone", **more)["item"]
+
+    def validated(self, to: str = "fix") -> int:
+        item = self.found()
+        self.do("growth", "validate", item=item, checked="same steps on build 412: the garden is empty", to=to,
+                spec="a saved garden is there after a restart; test_restore_after_restart; drafts stay on the phone")
+        return item
+
+    def fixed(self) -> int:
+        item = self.validated()
+        self.do("fix", "take", item=item, next="write the failing test")
+        self.do("fix", "done", item=item, evidence="commit abc123; test_restore_after_restart passes")
+        return item
+
+    def item(self, id_: int) -> dict:
+        return next(i for i in self.do("gate", "board")["items"] if i["id"] == id_)
+
+    def test_a_finding_needs_evidence_and_what_a_user_sees_or_loses(self) -> None:
+        for details in ("", "   "):
+            with self.subTest(details), self.assertRaisesRegex(Refused, "needs evidence in details"):
+                self.do("watch", "add", kind="finding", title="Empty garden", details=details, impact="work is lost")
+        with self.assertRaisesRegex(Refused, "what a user sees or loses"):
+            self.do("watch", "add", kind="finding", title="Empty garden", details="3 of 3 tries")
+        with self.assertRaisesRegex(Refused, "impact= goes with kind=finding"):
+            self.do("watch", "add", kind="chore", title="Tidy up", impact="none")
+        self.assertEqual(self.do("watch", "board")["items"], [])
+        found = self.item(self.found())
+        self.assertEqual((found["finding"]["finder"], found["finding"]["impact"]), ("watch", "the garden they drew is gone"))
+
+    def test_the_finder_cannot_check_their_own_finding(self) -> None:
+        item = self.found()
+        for verb, args in (("validate", {"checked": "I looked again", "spec": "it works; a test; nothing else"}),
+                           ("refute", {"reason": "on second thought it is fine"}), ("take", {"next": "check it myself"})):
+            with self.subTest(verb), self.assertRaisesRegex(Refused, "you found item 1, so another member has to check it"):
+                self.do("watch", verb, item=item, **args)
+        with self.assertRaisesRegex(Refused, "another member has to check your finding"):
+            self.found(to="watch")
+        self.assertIsNone(self.item(item)["finding"]["validated_by"])
+
+    def test_nothing_is_built_before_the_check(self) -> None:
+        item = self.found()
+        with self.assertRaisesRegex(Refused, "validate or refute it first"):
+            self.do("watch", "done", item=item, evidence="fixed it myself")
+        self.do("growth", "take", item=item, next="repeat the steps on build 412")
+        with self.assertRaisesRegex(Refused, "item 1 has not been checked yet; validate or refute it first"):
+            self.do("growth", "done", item=item, evidence="fixed while I was there")
+        with self.assertRaisesRegex(Refused, "growth has item 1"):
+            self.do("fix", "validate", item=item, checked="x", spec="y")
+        self.now += 3601
+        self.do("fix", "take", item=item, next="the check lapsed, so I repeat the steps")
+
+    def test_validating_records_the_spec_and_offers_the_fix(self) -> None:
+        item = self.validated()
+        offered = self.do("fix", "start")["waiting_on_you"]["offered_to_you"][0]
+        self.assertEqual((offered["id"], offered["state"], offered["step"]), (item, "open", "validated by growth, to fix"))
+        self.assertEqual((offered["finding"]["validated_by"], offered["finding"]["checked"], offered["finding"]["spec"]),
+                         ("growth", "same steps on build 412: the garden is empty",
+                          "a saved garden is there after a restart; test_restore_after_restart; drafts stay on the phone"))
+        with self.assertRaisesRegex(Refused, "item 1 is validated and waits for a fix"):
+            self.do("fix", "validate", item=item, checked="again", spec="again")
+        with self.assertRaisesRegex(Refused, "offer it to one of"):
+            self.do("growth", "validate", item=self.found(), checked="x", spec="y", to="nobody")
+
+    def test_a_fix_goes_to_the_finder_and_does_not_close_the_finding(self) -> None:
+        item = self.fixed()
+        row = self.item(item)
+        self.assertEqual((row["state"], row["owner"], row["offered_to"]), ("open", None, "watch"))
+        self.assertIn("confirm", row["next"])
+        self.assertEqual((row["finding"]["fixed_by"], row["finding"]["fix_evidence"]),
+                         ("fix", "commit abc123; test_restore_after_restart passes"))
+        self.assertEqual(self.do("watch", "board")["done_in_the_last_day"], [])
+
+    def test_the_fixer_cannot_confirm_their_own_fix(self) -> None:
+        item = self.fixed()
+        for verb, args in (("confirm", {"seen": "looks fine to me"}), ("reopen", {"seen": "one more thing"}),
+                           ("take", {"next": "look at it myself"})):
+            with self.subTest(verb), self.assertRaisesRegex(Refused, "you fixed item 1, so another member has to look"):
+                self.do("fix", verb, item=item, **args)
+        with self.assertRaisesRegex(Refused, "use confirm or reopen"):
+            self.do("fix", "done", item=item, evidence="done again")
+        self.assertEqual(self.item(item)["state"], "open")
+
+    def test_confirming_closes_it(self) -> None:
+        item = self.fixed()
+        self.do("watch", "confirm", item=item, seen="build 413: the garden is there after 3 restarts")
+        board = self.do("watch", "board")
+        self.assertEqual(board["items"], [])
+        closed = board["done_in_the_last_day"][0]
+        self.assertEqual((closed["id"], closed["evidence"], closed["step"]),
+                         (item, "build 413: the garden is there after 3 restarts", "fixed by fix, confirmed by watch"))
+        with self.assertRaisesRegex(Refused, "item 1 is done"):
+            self.do("growth", "reopen", item=item, seen="back again")
+
+    def test_reopening_returns_it_to_the_fixer_until_it_is_gone(self) -> None:
+        item = self.fixed()
+        self.do("watch", "reopen", item=item, seen="build 413: still empty after the second restart")
+        offered = self.do("fix", "start")["waiting_on_you"]["offered_to_you"][0]
+        self.assertEqual((offered["id"], offered["next"], offered["step"]),
+                         (item, "build 413: still empty after the second restart", "validated by growth, reopened, to fix again"))
+        self.assertEqual((offered["finding"]["validated_by"], offered["finding"]["fixed_by"]), ("growth", None))
+        with self.assertRaisesRegex(Refused, "waits for a fix"):
+            self.do("watch", "confirm", item=item, seen="too early")
+        self.do("fix", "take", item=item, next="cover the second restart in the test")
+        self.do("fix", "done", item=item, evidence="commit def456; the test restarts twice")
+        self.do("watch", "confirm", item=item, seen="build 414: there after 5 restarts")
+        self.assertEqual(self.do("watch", "board")["done_in_the_last_day"][0]["step"], "fixed by fix, confirmed by watch")
+
+    def test_refuting_closes_it_with_the_reason(self) -> None:
+        item = self.found()
+        self.do("growth", "refute", item=item, reason="build 412 was a test build with an empty database")
+        closed = self.do("watch", "board")["done_in_the_last_day"][0]
+        self.assertEqual((closed["id"], closed["evidence"], closed["step"]),
+                         (item, "build 412 was a test build with an empty database", "finding, refuted by growth"))
+        with self.assertRaisesRegex(Refused, "item 1 is done"):
+            self.do("fix", "validate", item=item, checked="x", spec="y")
+        with self.assertRaisesRegex(Refused, "waits for a fix"):
+            self.do("fix", "refute", item=self.validated(), reason="not a problem after all")
+
+    def test_one_account_cannot_fill_both_sides_of_a_check(self) -> None:
+        item = self.found()
+        with self.assertRaisesRegex(Refused, "not yours"):
+            self.do("watch", "hand", item=item, to="watch", need="check my own finding")
+        self.do("growth", "take", item=item, next="repeat the steps")
+        with self.assertRaisesRegex(Refused, "hand over to one of fix$"):
+            self.do("growth", "hand", item=item, to="watch", need="check it yourself")
+        for verb, args in (("take", {"next": "mine again"}), ("refute", {"reason": "never mind"})):
+            with self.subTest(verb), self.assertRaisesRegex(Refused, "growth has item 1|you found item 1"):
+                self.do("watch", verb, item=item, **args)
+        self.do("growth", "validate", item=item, checked="same steps", spec="there after restart; a test; no more", to="watch")
+        self.do("watch", "take", item=item, next="the finder may build the fix")
+        self.do("watch", "done", item=item, evidence="commit abc123")
+        self.assertEqual(self.item(item)["offered_to"], "growth")
+        with self.assertRaisesRegex(Refused, "you fixed item 1"):
+            self.do("watch", "confirm", item=item, seen="gone, I promise")
+        self.do("fix", "take", item=item, next="look on build 413")
+        with self.assertRaisesRegex(Refused, "hand over to one of growth$"):
+            self.do("fix", "hand", item=item, to="watch", need="confirm your own fix")
+        self.do("fix", "confirm", item=item, seen="build 413: the garden is there")
+        facts = self.do("gate", "board")["done_in_the_last_day"][0]["finding"]
+        self.assertNotEqual(facts["finder"], facts["validated_by"])
+        self.assertNotEqual(facts["fixed_by"], facts["confirmed_by"])
+
+    def test_a_fix_with_nobody_to_offer_it_to_is_shown_to_the_others_at_once(self) -> None:
+        item = self.do("gate", "add", kind="finding", title="The price is wrong", details="adrian saw 12 where 15 is set",
+                       impact="a buyer pays too little")["item"]
+        self.do("growth", "validate", item=item, checked="the price page shows 12", spec="shows 15; a test; nothing else")
+        self.do("growth", "take", item=item, next="fix it myself")
+        self.do("growth", "done", item=item, evidence="commit abc123")
+        self.assertIsNone(self.item(item)["offered_to"])
+        with self.assertRaisesRegex(Refused, "you fixed item 1"):
+            self.do("growth", "confirm", item=item, seen="15 now")
+        self.assertEqual(self.do("growth", "start")["waiting_on_you"]["nobody_has_these"], [])
+        self.assertEqual([i["id"] for i in self.do("fix", "start")["waiting_on_you"]["nobody_has_these"]], [item])
+        self.do("fix", "confirm", item=item, seen="the price page shows 15")
+
+    def test_each_step_leaves_one_log_entry_and_the_log_verifies(self) -> None:
+        item = self.fixed()
+        self.do("watch", "reopen", item=item, seen="still empty")
+        self.do("fix", "take", item=item, next="again")
+        self.do("fix", "done", item=item, evidence="commit def456")
+        self.do("watch", "confirm", item=item, seen="gone")
+        self.do("growth", "refute", item=self.found(), reason="a test build")
+        log = [(r["member"], r["action"], r["subject"]) for r in self.do("gate", "log")["log"]]
+        self.assertEqual(log, [("watch", "add", "item 1"), ("growth", "validate", "item 1"), ("fix", "take", "item 1"),
+                               ("fix", "fixed", "item 1"), ("watch", "reopen", "item 1"), ("fix", "take", "item 1"),
+                               ("fix", "fixed", "item 1"), ("watch", "confirm", "item 1"), ("watch", "add", "item 2"),
+                               ("growth", "refute", "item 2")])
+        self.assertEqual(self.team.verify_log(), 10)
+
+    def test_a_refused_step_leaves_no_log_entry(self) -> None:
+        item = self.found()
+        for who, verb, args in (("watch", "validate", {"checked": "x", "spec": "y"}), ("growth", "validate", {"checked": "x"}),
+                                ("growth", "confirm", {"seen": "x"}), ("growth", "refute", {"reason": ""})):
+            with self.subTest(verb), self.assertRaises(Refused):
+                self.do(who, verb, item=item, **args)
+        self.assertEqual(self.team.verify_log(), 1)
+
+    def test_an_existing_board_gains_findings_at_the_next_start(self) -> None:
+        path = self.folder / "old.db"
+        old = sqlite3.connect(path)
+        old.executescript(team.SCHEMA + "DROP TABLE findings;"
+                          "INSERT INTO items (kind,title,created_by,created_at,updated_at) VALUES ('chore','old work','fix',1,1);")
+        self.assertIsNone(old.execute("SELECT 1 FROM sqlite_master WHERE name='findings'").fetchone())
+        old.close()
+        self.team.db.close()
+        self.team = team.Team(path, {"members": {"watch": {"uid": 1}, "growth": {"uid": 2}, "fix": {"uid": 3},
+                                                 "gate": {"uid": 9, "relay": True}}}, clock=lambda: self.now)
+        self.addCleanup(self.team.db.close)
+        self.assertEqual(self.found(), 2)
+        self.do("growth", "validate", item=2, checked="same steps", spec="there after restart; a test; no more")
+        self.assertEqual([(i["title"], i.get("step")) for i in self.do("fix", "board")["items"]],
+                         [("old work", None), ("A saved garden is empty after a restart", "validated by growth, to fix")])
+
+    def test_each_member_sees_the_step_that_waits_for_them(self) -> None:
+        item = self.found()
+        waits = "finding, waiting for a check by someone other than watch"
+        for who in ("growth", "fix"):
+            self.assertEqual([(i["id"], i["step"]) for i in self.do(who, "start")["waiting_on_you"]["nobody_has_these"]],
+                             [(item, waits)])
+        self.assertEqual(self.do("watch", "start")["waiting_on_you"]["nobody_has_these"], [])
+        self.assertEqual(self.item(item)["step"], waits)
+        self.do("growth", "take", item=item, next="repeat the steps")
+        self.assertEqual(self.do("fix", "start")["others_are_doing"],
+                         [f"growth: A saved garden is empty after a restart ({waits}; next: repeat the steps)"])
+        self.do("growth", "validate", item=item, checked="same steps", spec="there after restart; a test; no more", to="fix")
+        news = self.do("watch", "start")["news"]
+        self.assertEqual([(n["action"], n["step_now"]) for n in news],
+                         [("take", "validated by growth, to fix"), ("validate", "validated by growth, to fix")])
+        self.do("fix", "take", item=item, next="write the failing test")
+        self.assertEqual(self.do("fix", "start")["waiting_on_you"]["yours"][0]["step"], "validated by growth, to fix")
+        self.do("fix", "done", item=item, evidence="commit abc123")
+        fixed = "fixed by fix, waiting for confirmation by someone other than fix"
+        self.assertEqual(self.do("watch", "start")["waiting_on_you"]["offered_to_you"][0]["step"], fixed)
+        self.assertEqual(self.do("growth", "start")["waiting_on_you"]["nobody_has_these"], [])
+        self.now += 1801
+        self.assertEqual([i["step"] for i in self.do("growth", "start")["waiting_on_you"]["nobody_has_these"]], [fixed])
+        self.assertEqual(self.do("fix", "start")["waiting_on_you"]["nobody_has_these"], [])
+
+    def test_a_finding_offered_for_a_check_waits_its_turn_before_others_see_it(self) -> None:
+        self.found(to="growth")
+        self.assertEqual(len(self.do("growth", "start")["waiting_on_you"]["offered_to_you"]), 1)
+        self.assertEqual(self.do("fix", "start")["waiting_on_you"]["nobody_has_these"], [])
+        self.now += 1801
+        self.assertEqual(len(self.do("fix", "start")["waiting_on_you"]["nobody_has_these"]), 1)
+        self.assertEqual(self.do("watch", "start")["waiting_on_you"]["nobody_has_these"], [])
+
+
 class Record(Board):
     def test_the_log_refuses_edits_and_notices_them(self) -> None:
         self.do("watch", "add", kind="chore", title="x")
@@ -276,6 +509,15 @@ class Socket(unittest.TestCase):
         self.assertEqual(team.request("board", {}, path)["items"][0]["created_by"], "watch")
         with self.assertRaises(Refused):
             team.request("add", {"who": "fix", "kind": "chore", "title": "x"}, path)
+
+    def test_a_claimed_name_does_not_get_round_four_eyes(self) -> None:
+        path = self.serve(os.getuid())
+        team.request("add", {"kind": "finding", "title": "x", "details": "seen twice", "impact": "work is lost"}, path)
+        with self.assertRaisesRegex(Refused, "you found item 1"):
+            team.request("validate", {"item": 1, "checked": "x", "spec": "y"}, path)
+        with self.assertRaises(Refused):
+            team.request("validate", {"who": "fix", "item": 1, "checked": "x", "spec": "y"}, path)
+        self.assertIsNone(team.request("board", {}, path)["items"][0]["finding"]["validated_by"])
 
     def test_two_servers_cannot_share_a_board(self) -> None:
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

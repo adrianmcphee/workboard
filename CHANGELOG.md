@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `workboard team`: a shared board for a team of agents that does more than write code. A Unix-socket server identifies each member by its operating-system account. Work items have one owner, a next step and a lease; updates to the person are checked by a second member before they are posted; feedback becomes an answer, work, a standing rule or one reasoned disagreement. Limits, a pause and an append-only chained log are built in.
+- Team board findings pass two four-eyes checks, enforced from the account at the socket. A member adds an item of kind `finding` with evidence in `details` and what a user sees or loses in `impact`. A member other than the finder uses `validate item= checked= spec= [to=]` or `refute item= reason=`; before that, `done` is refused and the finder cannot take it. `done` on a validated finding records the fix and offers the item to the finder instead of closing it. A member other than the fixer uses `confirm item= seen=`, which closes it, or `reopen item= seen=`, which returns it to the fixer. No verb lets one member fill both sides of either check. `start` and `board` show each finding's step in plain words, and a finding that waits for a second member is listed for the members who may do that step. The facts live in a new `findings` table that an existing board database gains at the next start.
 
 - Custom landing commands record the exact original or replayed candidate even when another push advances main. Commands that replay the candidate report both commit IDs through `WORKBOARD_LAND_RESULT`.
 

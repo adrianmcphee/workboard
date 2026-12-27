@@ -598,9 +598,29 @@ workboard team finish read_up_to=118                    # last call of every run
 | To | Members use |
 |---|---|
 | Share work | `add`, `take`, `note`, `hand`, `done`. One owner at a time. `done` needs evidence. `hand` names who and what they need to do |
+| Report a problem and see it through | `add kind=finding`, then another member uses `validate` or `refute`; after the fix (`take`, `done`), a member other than the fixer uses `confirm` or `reopen` |
 | Ask you to choose | `ask item= question= options="Go back \| Wait"`. The item waits for your answer. A second question must say why it is a different decision |
 | Tell you something | `draft`, then another member uses `agree` or `object`. The author may `revise` or `withdraw` |
 | Answer you | `pick`, then `respond how=answer`, `do`, `rule` or `disagree` |
+
+**A finding passes two four-eyes checks.** A problem a member finds is an item of kind `finding`. It needs evidence in `details` and, in `impact`, what a user sees or loses. The board holds it to four steps and decides who may do each from the account at the socket, never from a name in the request:
+
+1. **Found.** The member who adds it is its finder.
+2. **Validated.** A member other than the finder checks it at the source, then either writes what the fix has to do (`validate`) or closes it as not a problem (`refute`). Until then nothing is built on it: `done` is refused, and the finder cannot `take` it.
+3. **Fixed.** A member takes it and builds from the spec. `done` does not close a finding. It records who fixed it and offers it to the finder, or to the validator when the finder built the fix.
+4. **Confirmed.** A member other than the one who fixed it looks where the problem was seen and uses `confirm`, which closes it, or `reopen`, which returns it to the fixer with what is still wrong.
+
+```sh
+workboard team add kind=finding title="A saved garden is empty after a restart" details="3 of 3 tries on build 412; steps in case 88" impact="the garden they drew is gone"
+workboard team validate item=7 checked="same steps on build 412: the garden is empty" spec="a saved garden is there after a restart; test_restore_after_restart proves it; drafts stay on the phone" to=fix
+workboard team refute item=7 reason="build 412 was a test build with an empty database"
+workboard team take item=7 next="write the failing test"
+workboard team done item=7 evidence="commit abc123; test_restore_after_restart passes"
+workboard team confirm item=7 seen="build 413: the garden is there after 3 restarts"
+workboard team reopen item=7 seen="build 413: still empty after the second restart"
+```
+
+One member cannot fill both sides of either check under any verb: a finding cannot be taken by, handed to or offered to the member who may not do its next step. `start` and `board` show each finding's step in plain words, such as "finding, waiting for a check by someone other than watch", "validated by care, to fix" and "fixed by fix, waiting for confirmation by someone other than fix". A finding that waits for a second member and was offered to nobody is listed at once, under `nobody_has_these`, for every member who may do that step. One that was offered to a member is listed for the others after `unowned_minutes` (30), like any work nobody picked up.
 
 **Updates are agreed before you see them.** A draft is posted when a second member has checked it. An objection holds it until the author revises it. If they still disagree when `review_minutes` runs out, you get the update with the objection beside it. `urgent=yes` posts at once, marked as unchecked, and the check follows as a second message.
 

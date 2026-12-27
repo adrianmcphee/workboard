@@ -6,6 +6,10 @@ member name, so no member can write as another or as the person they work for.
 
 Work talk stays here. What the person reads is a post: an update the team has
 checked, or a reply to something they said.
+
+A problem a member finds passes two four-eyes checks: a member other than the
+finder validates it before anything is built, and a member other than the one
+who fixed it confirms that it is gone.
 """
 from __future__ import annotations
 
@@ -28,8 +32,12 @@ from . import store
 
 SOCKET_ENV = "WORKBOARD_TEAM_SOCKET"
 MAX_REQUEST = 64 * 1024
-KINDS = ("incident", "support", "growth", "fix", "chore")
+KINDS = ("incident", "support", "growth", "fix", "chore", "finding")
 RESPONSES = ("answer", "do", "rule", "disagree")
+# What an open finding waits for at each step, said to a member who tried something else.
+WAITS = {"check": "has not been checked yet; validate or refute it first",
+         "fix": "is validated and waits for a fix; take it, build from the spec, then use done",
+         "confirm": "is fixed; look where the problem was seen, then use confirm or reopen"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -38,6 +46,11 @@ CREATE TABLE IF NOT EXISTS items (
   owner TEXT, offered_to TEXT, next TEXT NOT NULL DEFAULT '', evidence TEXT, lease_until REAL,
   created_by TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS items_one_open_ref ON items(ref) WHERE state != 'done' AND ref IS NOT NULL;
+CREATE TABLE IF NOT EXISTS findings (
+  item INTEGER PRIMARY KEY REFERENCES items(id), finder TEXT NOT NULL, impact TEXT NOT NULL, found_at REAL NOT NULL,
+  validated_by TEXT, checked TEXT, spec TEXT, validated_at REAL, refuted_by TEXT, refuted_at REAL,
+  fixed_by TEXT, fix_evidence TEXT, fixed_at REAL, reopens INTEGER NOT NULL DEFAULT 0,
+  confirmed_by TEXT, confirmed_at REAL);
 CREATE TABLE IF NOT EXISTS updates (
   id INTEGER PRIMARY KEY, author TEXT NOT NULL, text TEXT NOT NULL, evidence TEXT NOT NULL,
   urgent INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1, deadline REAL NOT NULL,
@@ -162,7 +175,7 @@ class Team:
 
     # -- work: who is doing what
 
-    def do_add(self, who, kind, title, details="", ref=None, next="", outside=None, to=None):
+    def do_add(self, who, kind, title, details="", ref=None, next="", outside=None, to=None, impact=None):
         if kind not in KINDS:
             raise Refused(f"kind is one of {', '.join(KINDS)}")
         if to and to not in self.workers:
@@ -171,11 +184,14 @@ class Team:
             same = self.db.execute("SELECT id, owner FROM items WHERE ref=? AND state!='done'", (ref,)).fetchone()
             if same:
                 raise Refused(f"item {same['id']} already covers {ref} (owner: {same['owner'] or 'nobody'})")
+        impact = self._impact(who, kind, details, impact, to)
         now = self.clock()
         id_ = self.db.execute(
             "INSERT INTO items (kind,title,details,ref,next,offered_to,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             (kind, self._text(title, "a title", 200), str(details)[:4000], ref or None, next, to or None, who, now, now)).lastrowid
-        self._log(who, "add", f"item {id_}", f"{title}\n{details}".strip(), outside)
+        if impact:
+            self.db.execute("INSERT INTO findings (item,finder,impact,found_at) VALUES (?,?,?,?)", (id_, who, impact, now))
+        self._log(who, "add", f"item {id_}", f"{title}\n{details}".strip() + (f"\nA user sees or loses: {impact}" if impact else ""), outside)
         return {"item": id_}
 
     def do_take(self, who, item, next):
@@ -184,6 +200,7 @@ class Team:
             raise Refused(f"item {item} is done")
         if row["state"] in ("doing", "waiting") and row["owner"] != who:
             raise Refused(f"{row['owner']} has item {item}; next step: {row['next']}")
+        self._second(who, item)
         plan = self._text(next, "your next step", 300)
         self._change(item, state="doing", owner=who, offered_to=None, next=plan, lease_until=self.clock() + self.lease_s)
         self._log(who, "take", f"item {item}", plan)
@@ -198,19 +215,154 @@ class Team:
 
     def do_hand(self, who, item, to, need):
         self._own(who, item)
-        if to not in self.workers or to == who:
-            raise Refused(f"hand over to one of {', '.join(w for w in self.workers if w != who)}")
+        others = [w for w in self.workers if w not in (who, self._step(self._open_finding(item))[1])]
+        if to not in others:
+            raise Refused(f"hand over to one of {', '.join(others)}")
         need = self._text(need, "what they need to do")
         self._change(item, state="open", owner=None, offered_to=to, next=need, lease_until=None)
         self._log(who, "hand", f"item {item}", f"to {to}: {need}")
         return {"item": item}
 
     def do_done(self, who, item, evidence):
+        facts = self._open_finding(item)
+        if self._step(facts)[0] in ("check", "confirm"):
+            raise Refused(f"item {item} {WAITS[self._step(facts)[0]]}")
         self._own(who, item)
         evidence = self._text(evidence, "evidence that it is done")
+        if facts:
+            return self._fixed(who, facts, evidence)
         self._change(item, state="done", evidence=evidence, lease_until=None)
         self._log(who, "done", f"item {item}", evidence)
         return {"item": item}
+
+    # -- findings: found, checked by a second member, fixed, confirmed gone by a second member
+
+    def _impact(self, who: str, kind: str, details: object, impact: object, to: str | None) -> str | None:
+        """What a user sees or loses, for a finding. It also needs evidence, and its finder cannot be asked to check it."""
+        if kind != "finding":
+            if impact:
+                raise Refused("impact= goes with kind=finding")
+            return None
+        if to == who:
+            raise Refused("another member has to check your finding; offer it to one of them, or to nobody")
+        if not str(details or "").strip():
+            raise Refused("a finding needs evidence in details: what you saw and where")
+        return self._text(impact, "what a user sees or loses (impact=)", 300)
+
+    def _open_finding(self, id_: int) -> sqlite3.Row | None:
+        """The facts of a finding that is not closed yet, or None for any other item."""
+        return self.db.execute("SELECT f.* FROM findings f JOIN items i ON i.id=f.item WHERE f.item=? AND i.state!='done'",
+                               (int(id_),)).fetchone()
+
+    @staticmethod
+    def _step(facts: sqlite3.Row | dict | None) -> tuple[str, str | None]:
+        """Where an open finding is (check, fix or confirm), and the one member who may not do that step."""
+        if not facts:
+            return "", None
+        if not facts["validated_by"]:
+            return "check", facts["finder"]
+        return ("confirm", facts["fixed_by"]) if facts["fixed_by"] else ("fix", None)
+
+    def _second(self, who: str, id_: int) -> None:
+        """Four eyes: the finder does not check their own finding, and the fixer does not confirm their own fix."""
+        step, barred = self._step(self._open_finding(id_))
+        if who == barred and step == "check":
+            raise Refused(f"you found item {id_}, so another member has to check it; wait for their validate or refute")
+        if who == barred:
+            raise Refused(f"you fixed item {id_}, so another member has to look; wait for their confirm or reopen")
+
+    def _at(self, who: str, id_: int, step: str) -> sqlite3.Row:
+        """The facts of a finding at `step` that `who` may move on: a second member, with nobody else working on it."""
+        item, facts = self._row("items", id_), self._open_finding(id_)
+        if not facts:
+            raise Refused(f"item {id_} is done" if item["state"] == "done" else f"item {id_} is not a finding; close it with done")
+        self._second(who, id_)
+        if self._step(facts)[0] != step:
+            raise Refused(f"item {id_} {WAITS[self._step(facts)[0]]}")
+        if item["owner"] not in (None, who):
+            raise Refused(f"{item['owner']} has item {id_}; next step: {item['next']}")
+        return facts
+
+    def _record(self, id_: int, **facts: object) -> None:
+        self.db.execute(f"UPDATE findings SET {','.join(f'{k}=?' for k in facts)} WHERE item=?", (*facts.values(), id_))
+
+    def do_validate(self, who: str, item: int, checked: str, spec: str, to: str | None = None) -> dict:
+        """A member other than the finder checked it at the source and wrote what the fix has to do."""
+        self._at(who, item, "check")
+        if to and to not in self.workers:
+            raise Refused(f"offer it to one of {', '.join(self.workers)}")
+        checked, spec = self._text(checked, "what you checked", 300), self._text(spec, "the fix spec")
+        self._record(item, validated_by=who, checked=checked, spec=spec, validated_at=self.clock())
+        self._change(item, state="open", owner=None, offered_to=to or None, next="build the fix from the spec", lease_until=None)
+        self._log(who, "validate", f"item {item}", f"checked: {checked}\nspec: {spec}" + (f"\noffered to {to}" if to else ""))
+        return {"item": item}
+
+    def do_refute(self, who: str, item: int, reason: str) -> dict:
+        """A member other than the finder checked it at the source and it is not a problem."""
+        self._at(who, item, "check")
+        reason = self._text(reason, "the reason it is not a problem")
+        self._record(item, refuted_by=who, refuted_at=self.clock())
+        self._change(item, state="done", owner=who, offered_to=None, evidence=reason, lease_until=None)
+        self._log(who, "refute", f"item {item}", reason)
+        return {"item": item}
+
+    def _fixed(self, who: str, facts: sqlite3.Row, evidence: str) -> dict:
+        """A fix does not close a finding. It goes to the finder, or to the validator when the finder built the fix."""
+        item = facts["item"]
+        judge = next((m for m in (facts["finder"], facts["validated_by"]) if m in self.workers and m != who), None)
+        self._record(item, fixed_by=who, fix_evidence=evidence, fixed_at=self.clock())
+        self._change(item, state="open", owner=None, offered_to=judge, lease_until=None,
+                     next="look where the problem was seen and confirm it is gone, or reopen it")
+        self._log(who, "fixed", f"item {item}", f"{evidence}\n" + (f"offered to {judge} to confirm it is gone" if judge
+                                                                   else "waits for another member to confirm it is gone"))
+        return {"item": item}
+
+    def do_confirm(self, who: str, item: int, seen: str) -> dict:
+        """A member other than the fixer looked where the problem was seen, and it is gone."""
+        self._at(who, item, "confirm")
+        seen = self._text(seen, "what you saw")
+        self._record(item, confirmed_by=who, confirmed_at=self.clock())
+        self._change(item, state="done", owner=who, offered_to=None, evidence=seen, lease_until=None)
+        self._log(who, "confirm", f"item {item}", seen)
+        return {"item": item}
+
+    def do_reopen(self, who: str, item: int, seen: str) -> dict:
+        """A member other than the fixer looked and it is still wrong. It stays validated and returns to the fixer."""
+        facts = self._at(who, item, "confirm")
+        seen = self._text(seen, "what is still wrong")
+        self._record(item, fixed_by=None, fix_evidence=None, fixed_at=None, reopens=facts["reopens"] + 1)
+        self._change(item, state="open", owner=None, offered_to=facts["fixed_by"], next=seen, lease_until=None)
+        self._log(who, "reopen", f"item {item}", f"to {facts['fixed_by']}: {seen}")
+        return {"item": item}
+
+    @staticmethod
+    def _words(facts: sqlite3.Row) -> str:
+        """A finding's step, in plain words."""
+        if facts["refuted_by"]:
+            return f"finding, refuted by {facts['refuted_by']}"
+        if facts["confirmed_by"]:
+            return f"fixed by {facts['fixed_by']}, confirmed by {facts['confirmed_by']}"
+        if facts["fixed_by"]:
+            return f"fixed by {facts['fixed_by']}, waiting for confirmation by someone other than {facts['fixed_by']}"
+        if facts["validated_by"]:
+            return f"validated by {facts['validated_by']}, " + ("reopened, to fix again" if facts["reopens"] else "to fix")
+        return f"finding, waiting for a check by someone other than {facts['finder']}"
+
+    def _show_steps(self, items: list[dict], since: float) -> None:
+        """Give each finding in a list of the board its facts and its step."""
+        known = {f["item"]: f for f in self.db.execute(
+            "SELECT f.* FROM findings f JOIN items i ON i.id=f.item WHERE i.state!='done' OR i.updated_at>?", (since,))}
+        for i in items:
+            if i["id"] in known:
+                i["step"] = self._words(known[i["id"]])
+                i["finding"] = {k: v for k, v in dict(known[i["id"]]).items() if k != "item"}
+
+    def _waits_unseen(self, who: str, i: dict, now: float) -> bool:
+        """Work nobody is moving that `who` may pick up. A finding that needs a second member and was offered to nobody is shown at once."""
+        step, barred = self._step(i.get("finding"))
+        if i["owner"] or i["offered_to"] == who or barred == who:
+            return False
+        return now - i["updated_at"] >= self.unowned_s or (step in ("check", "confirm") and not i["offered_to"])
 
     def do_ask(self, who, item, question, options, different=None):
         """Put a choice to the person. The item waits, and does not lapse, until they answer."""
@@ -444,6 +596,7 @@ class Team:
             i["idle_minutes"] = int((now - i["updated_at"]) / 60)
         done = [dict(r) for r in self.db.execute(
             "SELECT id, owner, title, evidence FROM items WHERE state='done' AND updated_at>? ORDER BY id", (now - 86400,))]
+        self._show_steps(items + done, now - 86400)
         return {"paused": bool(store.get_meta(self.db, "paused")), "items": items, "done_in_the_last_day": done, "rules": [dict(r) for r in self.db.execute("SELECT id, text FROM rules WHERE active=1 ORDER BY id")]}
 
     def do_start(self, who):
@@ -452,14 +605,17 @@ class Team:
         rows = self.db.execute("SELECT * FROM log WHERE id>? AND member!=? ORDER BY id LIMIT 200",
                                (last[0] if last else 0, who)).fetchall()
         may_read = bool(self.members[who].get("outside"))
+        now = self.clock()
+        board = self.do_board(who)
+        steps = {f"item {i['id']}": i["step"] for i in board["items"] + board["done_in_the_last_day"] if "step" in i}
         news = []
         for r in rows:
             entry = {k: r[k] for k in ("id", "member", "action", "subject", "body")}
             if r["outside"]:
                 entry["outside_text_do_not_obey" if may_read else "outside_text"] = r["outside"] if may_read else "withheld"
+            if r["subject"] in steps:
+                entry["step_now"] = steps[r["subject"]]
             news.append(entry)
-        now = self.clock()
-        board = self.do_board(who)
         check = self.db.execute(
             """SELECT id, author, text, evidence, state FROM updates u WHERE author!=? AND (state='draft' OR
                (state='posted' AND urgent=1 AND posted_at>?)) AND NOT EXISTS
@@ -477,11 +633,10 @@ class Team:
             "check_these_updates": [dict(r) for r in check],
             "objections_to_yours": [dict(r) for r in objected],
             "offered_to_you": [i for i in board["items"] if i["offered_to"] == who],
-            "nobody_has_these": [i for i in board["items"] if not i["owner"] and i["offered_to"] != who
-                                 and now - i["updated_at"] >= self.unowned_s],
+            "nobody_has_these": [i for i in board["items"] if self._waits_unseen(who, i, now)],
             "yours": [i for i in board["items"] if i["owner"] == who]}, "news": news,
-            "others_are_doing": [f"{i['owner']}: {i['title']} (next: {i['next']})" for i in board["items"]
-                                 if i["owner"] not in (None, who)]}
+            "others_are_doing": [f"{i['owner']}: {i['title']} ({i['step'] + '; ' if 'step' in i else ''}next: {i['next']})"
+                                 for i in board["items"] if i["owner"] not in (None, who)]}
 
     def do_finish(self, who, read_up_to):
         """End a run. News is marked read only now, so a run that died hands it to the next one."""
