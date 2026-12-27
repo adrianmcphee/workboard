@@ -9,7 +9,12 @@ checked, or a reply to something they said.
 
 A problem a member finds passes two four-eyes checks: a member other than the
 finder validates it before anything is built, and a member other than the one
-who fixed it confirms that it is gone.
+who fixed it confirms that it is gone. A member whose settings say
+`checks = false` shares ordinary work and is never that second member.
+
+A connector is an account that carries facts between the board and a record
+kept elsewhere. It adds items, adds news to them, closes one when its record was
+closed outside, and reads what members did with them. It takes no part in the work.
 """
 from __future__ import annotations
 
@@ -19,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import socketserver
 import sqlite3
@@ -34,6 +40,10 @@ SOCKET_ENV = "WORKBOARD_TEAM_SOCKET"
 MAX_REQUEST = 64 * 1024
 KINDS = ("incident", "support", "growth", "fix", "chore", "finding")
 RESPONSES = ("answer", "do", "rule", "disagree")
+PREFIX = re.compile(r"[a-z][a-z0-9]{0,15}")  # what a connector's refs start with, before the colon
+MAX_REF = 200
+COVERED = "already covers"        # in the refusal of a second open item for one ref; a connector reads it
+CLOSED_BEFORE = "was closed before"  # in the refusal of a record a connector raises again without saying it came back
 # What an open finding waits for at each step, said to a member who tried something else.
 WAITS = {"check": "has not been checked yet; validate or refute it first",
          "fix": "is validated and waits for a fix; take it, build from the spec, then use done",
@@ -77,6 +87,10 @@ CREATE TABLE IF NOT EXISTS log (
   id INTEGER PRIMARY KEY, at REAL NOT NULL, member TEXT NOT NULL, action TEXT NOT NULL,
   subject TEXT NOT NULL, body TEXT NOT NULL, outside TEXT, hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS seen (member TEXT PRIMARY KEY, log_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS connectors (
+  member TEXT PRIMARY KEY, prefix TEXT NOT NULL, first_seen REAL NOT NULL, last_call REAL);
+CREATE TABLE IF NOT EXISTS closed_outside (
+  item INTEGER PRIMARY KEY REFERENCES items(id), connector TEXT NOT NULL, at REAL NOT NULL);
 CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, 'the log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, 'the log is append-only'); END;
 """
@@ -94,6 +108,33 @@ class Refused(ValueError):
     """The request breaks a rule of the board. The message says which."""
 
 
+def roles(members: dict[str, dict]) -> tuple[dict[str, str], list[str], list[str]]:
+    """Who carries facts (each connector and its prefix), who works, and who may check a finding.
+
+    The relay and the connectors never work or check. A team in which fewer than two members may check is refused."""
+    connectors: dict[str, str] = {}
+    for name, member in members.items():
+        if not isinstance(member.get("checks", True), bool):
+            raise Refused(f"{name}: checks is true or false")
+        if "connector" not in member:
+            continue
+        prefix = member["connector"]
+        if member.get("relay"):
+            raise Refused(f"{name} cannot be both the relay and a connector")
+        if not isinstance(prefix, str) or not PREFIX.fullmatch(prefix):
+            raise Refused(f"{name}: a connector's prefix is a short lower-case word, such as mbr")
+        if prefix in connectors.values():
+            raise Refused(f"two connectors share the prefix {prefix}, so the board cannot tell their records apart")
+        connectors[name] = prefix
+    workers = [name for name, member in members.items() if not member.get("relay") and name not in connectors]
+    checkers = [name for name in workers if members[name].get("checks", True)]
+    if len(checkers) < 2:
+        raise Refused(f"fewer than two members may check findings ({'only ' + checkers[0] if checkers else 'nobody'}), "
+                      "so a finding could never pass its two checks; the relay, a connector and a member with "
+                      "checks = false do not count")
+    return connectors, workers, checkers
+
+
 class Team:
     """Every rule of the board, over one database. `who` is always a proven identity."""
 
@@ -103,7 +144,9 @@ class Team:
         self.person: str = settings.get("person", "person")
         if self.person in self.members:
             raise Refused("the person cannot also be a member")
-        self.workers = [name for name, m in self.members.items() if not m.get("relay")]
+        self.connectors, self.workers, self.checkers = roles(self.members)
+        self.connector_writes = int(settings.get("connector_hourly_writes", 600))
+        self.quiet_s = float(settings.get("connector_quiet_minutes", 15)) * 60
         self.length = int(settings.get("message_length", 400))
         self.open_questions = int(settings.get("open_questions", 3))
         self.lease_s = float(settings.get("lease_minutes", 60)) * 60
@@ -117,6 +160,22 @@ class Team:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        with store.write(self.db):
+            self._first_seen()
+
+    def _first_seen(self) -> None:
+        """Give the board a name of its own, and note when it first saw each connector under its prefix.
+
+        The name tells two boards apart in an outside record. The time is kept across restarts, so a connector
+        that never calls becomes visible; a connector whose prefix changed starts anew."""
+        if not store.get_meta(self.db, "board_id"):
+            store.set_meta(self.db, "board_id", secrets.token_hex(8))
+        for name, prefix in self.connectors.items():
+            known = self.db.execute("SELECT prefix FROM connectors WHERE member=?", (name,)).fetchone()
+            if not known or known["prefix"] != prefix:
+                self.db.execute("""INSERT INTO connectors (member, prefix, first_seen) VALUES (?,?,?) ON CONFLICT(member)
+                                   DO UPDATE SET prefix=excluded.prefix, first_seen=excluded.first_seen, last_call=NULL""",
+                                (name, prefix, self.clock()))
 
     # -- shared pieces
 
@@ -175,15 +234,24 @@ class Team:
 
     # -- work: who is doing what
 
-    def do_add(self, who, kind, title, details="", ref=None, next="", outside=None, to=None, impact=None):
+    def do_add(self, who, kind, title, details="", ref=None, next="", outside=None, to=None, impact=None, again=False):
         if kind not in KINDS:
             raise Refused(f"kind is one of {', '.join(KINDS)}")
         if to and to not in self.workers:
             raise Refused(f"offer it to one of {', '.join(self.workers)}")
+        prefix = self.connectors.get(who)
+        if prefix and kind == "finding":
+            raise Refused("a connector brings in records; a member who sees a problem in one adds the finding")
+        if prefix and not (isinstance(ref, str) and ref.startswith(f"{prefix}:") and len(prefix) + 1 < len(ref) <= MAX_REF):
+            raise Refused(f"a connector's item needs ref={prefix}:... (at most {MAX_REF} characters), so its record is known")
         if ref:
             same = self.db.execute("SELECT id, owner FROM items WHERE ref=? AND state!='done'", (ref,)).fetchone()
             if same:
-                raise Refused(f"item {same['id']} already covers {ref} (owner: {same['owner'] or 'nobody'})")
+                raise Refused(f"item {same['id']} {COVERED} {ref} (owner: {same['owner'] or 'nobody'})")
+        if prefix and again not in (True, "yes"):  # the board remembers what the team closed, whatever the connector remembers
+            before = self.db.execute("SELECT id FROM items WHERE ref=? AND state='done' ORDER BY id DESC LIMIT 1", (ref,)).fetchone()
+            if before:
+                raise Refused(f"item {before['id']} covered {ref} and {CLOSED_BEFORE}; add it with again=yes when the record came back")
         impact = self._impact(who, kind, details, impact, to)
         now = self.clock()
         id_ = self.db.execute(
@@ -215,7 +283,8 @@ class Team:
 
     def do_hand(self, who, item, to, need):
         self._own(who, item)
-        others = [w for w in self.workers if w not in (who, self._step(self._open_finding(item))[1])]
+        step, barred = self._step(self._open_finding(item))
+        others = [w for w in (self.checkers if step in ("check", "confirm") else self.workers) if w not in (who, barred)]
         if to not in others:
             raise Refused(f"hand over to one of {', '.join(others)}")
         need = self._text(need, "what they need to do")
@@ -245,6 +314,9 @@ class Team:
             return None
         if to == who:
             raise Refused("another member has to check your finding; offer it to one of them, or to nobody")
+        if to and to not in self.checkers:
+            raise Refused(f"{to} does not check findings; offer it to one of "
+                          f"{', '.join(c for c in self.checkers if c != who)}, or to nobody")
         if not str(details or "").strip():
             raise Refused("a finding needs evidence in details: what you saw and where")
         return self._text(impact, "what a user sees or loses (impact=)", 300)
@@ -263,9 +335,16 @@ class Team:
             return "check", facts["finder"]
         return ("confirm", facts["fixed_by"]) if facts["fixed_by"] else ("fix", None)
 
+    def _checks(self, who: str, id_: int) -> None:
+        """Only a member who may check findings is the second pair of eyes."""
+        if who not in self.checkers:
+            raise Refused(f"you do not check findings, so item {id_} waits for a member who does")
+
     def _second(self, who: str, id_: int) -> None:
         """Four eyes: the finder does not check their own finding, and the fixer does not confirm their own fix."""
         step, barred = self._step(self._open_finding(id_))
+        if step in ("check", "confirm"):
+            self._checks(who, id_)
         if who == barred and step == "check":
             raise Refused(f"you found item {id_}, so another member has to check it; wait for their validate or refute")
         if who == barred:
@@ -274,6 +353,7 @@ class Team:
     def _at(self, who: str, id_: int, step: str) -> sqlite3.Row:
         """The facts of a finding at `step` that `who` may move on: a second member, with nobody else working on it."""
         item, facts = self._row("items", id_), self._open_finding(id_)
+        self._checks(who, id_)
         if not facts:
             raise Refused(f"item {id_} is done" if item["state"] == "done" else f"item {id_} is not a finding; close it with done")
         self._second(who, id_)
@@ -307,9 +387,10 @@ class Team:
         return {"item": item}
 
     def _fixed(self, who: str, facts: sqlite3.Row, evidence: str) -> dict:
-        """A fix does not close a finding. It goes to the finder, or to the validator when the finder built the fix."""
+        """A fix does not close a finding. It goes to the finder, or to the validator when the finder built the fix
+        or does not check findings."""
         item = facts["item"]
-        judge = next((m for m in (facts["finder"], facts["validated_by"]) if m in self.workers and m != who), None)
+        judge = next((m for m in (facts["finder"], facts["validated_by"]) if m in self.checkers and m != who), None)
         self._record(item, fixed_by=who, fix_evidence=evidence, fixed_at=self.clock())
         self._change(item, state="open", owner=None, offered_to=judge, lease_until=None,
                      next="look where the problem was seen and confirm it is gone, or reopen it")
@@ -336,8 +417,11 @@ class Team:
         return {"item": item}
 
     @staticmethod
-    def _words(facts: sqlite3.Row) -> str:
-        """A finding's step, in plain words."""
+    def _words(facts: sqlite3.Row, outside: str | None = None) -> str:
+        """A finding's step, in plain words. `outside` names the connector that closed it before its checks were done."""
+        if outside:
+            return f"finding, closed outside ({outside}) before it was " + (
+                "confirmed" if facts["fixed_by"] else "fixed" if facts["validated_by"] else "checked")
         if facts["refuted_by"]:
             return f"finding, refuted by {facts['refuted_by']}"
         if facts["confirmed_by"]:
@@ -348,19 +432,21 @@ class Team:
             return f"validated by {facts['validated_by']}, " + ("reopened, to fix again" if facts["reopens"] else "to fix")
         return f"finding, waiting for a check by someone other than {facts['finder']}"
 
-    def _show_steps(self, items: list[dict], since: float) -> None:
-        """Give each finding in a list of the board its facts and its step."""
-        known = {f["item"]: f for f in self.db.execute(
-            "SELECT f.* FROM findings f JOIN items i ON i.id=f.item WHERE i.state!='done' OR i.updated_at>?", (since,))}
-        for i in items:
-            if i["id"] in known:
-                i["step"] = self._words(known[i["id"]])
-                i["finding"] = {k: v for k, v in dict(known[i["id"]]).items() if k != "item"}
+    def _show_steps(self, rows: list[dict], key: str = "id") -> None:
+        """Give each row about an item its step in words: a finding's facts and step, and who closed an item outside."""
+        for row in rows:
+            closed = self.db.execute("SELECT connector FROM closed_outside WHERE item=?", (row[key],)).fetchone()
+            facts = self.db.execute("SELECT * FROM findings WHERE item=?", (row[key],)).fetchone()
+            if closed:
+                row["closed_outside"], row["step"] = closed["connector"], f"closed outside ({closed['connector']})"
+            if facts:
+                row["step"] = self._words(facts, closed["connector"] if closed else None)
+                row["finding"] = {k: v for k, v in dict(facts).items() if k != "item"}
 
     def _waits_unseen(self, who: str, i: dict, now: float) -> bool:
         """Work nobody is moving that `who` may pick up. A finding that needs a second member and was offered to nobody is shown at once."""
         step, barred = self._step(i.get("finding"))
-        if i["owner"] or i["offered_to"] == who or barred == who:
+        if i["owner"] or i["offered_to"] == who or barred == who or (step in ("check", "confirm") and who not in self.checkers):
             return False
         return now - i["updated_at"] >= self.unowned_s or (step in ("check", "confirm") and not i["offered_to"])
 
@@ -587,6 +673,91 @@ class Team:
         self.db.execute("UPDATE posts SET sent_at=? WHERE id=? AND sent_at IS NULL", (self.clock(), post))
         return {"post": post}
 
+    # -- connectors: accounts that carry facts to and from a record kept elsewhere, and take no part in the work
+
+    def _calling(self, who: str, verb: str) -> None:
+        """A connector's call: its own hourly limit on what it writes, and the time, which shows that it is alive.
+
+        A pause does not stop a connector: facts still come in while the team is paused. A refused call rolls
+        back, so only a call the board accepted counts as a sign of life."""
+        now = self.clock()
+        written = self.db.execute("SELECT COUNT(*) FROM log WHERE member=? AND at>?", (who, now - 3600)).fetchone()[0]
+        if verb != "outside_log" and written >= self.connector_writes:
+            raise Refused(f"{who} has written too much this hour; it has to wait")
+        self.db.execute("UPDATE connectors SET last_call=? WHERE member=?", (now, who))
+
+    def _quiet(self) -> list[str]:
+        """One sentence for each connector that made no accepted call for too long, or none since the board first saw it."""
+        now, quiet = self.clock(), []
+        for row in self.db.execute("SELECT * FROM connectors ORDER BY member"):
+            last = row["first_seen"] if row["last_call"] is None else row["last_call"]
+            if row["member"] not in self.connectors or now - last < self.quiet_s:
+                continue
+            minutes = int((now - last) / 60)
+            said = (f"has never called, and the board has known it for {minutes} minutes" if row["last_call"] is None
+                    else f"has not called for {minutes} minutes")
+            quiet.append(f"{row['member']} {said}; facts from outside may be missing")
+        return quiet
+
+    def _carried(self, who: str, ref: object = None, item: object = None) -> sqlite3.Row:
+        """The item a connector's news is about: the open item with that ref, or the item with that number, open or not.
+
+        Either way its ref starts with the connector's own prefix, so a connector reaches only what is linked to its records."""
+        prefix = self.connectors[who] + ":"
+        if (ref is None) == (item is None):
+            raise Refused("give ref= or item=, one of the two")
+        if item is not None:
+            row = self._row("items", item)
+        elif isinstance(ref, str) and ref.startswith(prefix):
+            row = self.db.execute("SELECT * FROM items WHERE ref=? AND state!='done'", (ref,)).fetchone()
+            if not row:
+                raise Refused(f"there is no open item for {ref}")
+        else:
+            row = None
+        if not row or not str(row["ref"] or "").startswith(prefix):
+            raise Refused(f"{who} carries news about {prefix} records only")
+        return row
+
+    def do_outside_note(self, who: str, text: str, ref: str | None = None, item: int | None = None,
+                        outside: str | None = None) -> dict:
+        """News from the outside record. It is added to the log and changes nothing on the item: a recovered
+        signal is not a check, and a second member still has to do each four-eyes step."""
+        row = self._carried(who, ref, item)
+        self._log(who, "outside_note", f"item {row['id']}", self._text(text, "the news"), outside)
+        return {"item": row["id"]}
+
+    def do_outside_close(self, who: str, ref: str, reason: str) -> dict:
+        """The party that owns the outside record closed it, so the open item closes, whoever holds it and
+        whatever its step. No four-eyes fact is filled in; the item is recorded as closed outside."""
+        id_ = self._carried(who, ref)["id"]
+        reason = self._text(reason, "the reason")
+        for question in self.db.execute("SELECT id FROM questions WHERE item=? AND answer IS NULL", (id_,)).fetchall():
+            self.db.execute("UPDATE questions SET answer=?, answered_at=? WHERE id=?",
+                            (f"not needed: item {id_} was closed outside ({who})", self.clock(), question["id"]))
+            self._post(who, f"Question {question['id']} needs no answer now: its item was closed outside ({who}).",
+                       f"question {question['id']}")
+        self._change(id_, state="done", offered_to=None, evidence=reason, lease_until=None)
+        self.db.execute("INSERT INTO closed_outside (item, connector, at) VALUES (?,?,?)", (id_, who, self.clock()))
+        self._log(who, "outside_close", f"item {id_}", reason)
+        return {"item": id_}
+
+    def do_outside_log(self, who: str, after: int = 0) -> dict:
+        """What members did with the items linked to this connector's records, oldest first, and which are open.
+
+        Never the text from outside, never the connector's own entries, never an item of another prefix or without a ref.
+        `board` is this board's own name, for telling two boards apart in the outside record."""
+        prefix = self.connectors[who] + ":"
+        mine = (len(prefix), prefix)
+        log = [dict(r) for r in self.db.execute(
+            """SELECT l.id, l.at, l.member, l.action, l.subject, l.body, i.id AS item, i.ref, i.kind, i.state
+               FROM log l JOIN items i ON i.id = CAST(substr(l.subject, 6) AS INTEGER) AND l.subject = 'item ' || i.id
+               WHERE l.id>? AND l.member!=? AND substr(i.ref, 1, ?)=? ORDER BY l.id LIMIT 200""", (int(after), who, *mine))]
+        open_ = [dict(r) for r in self.db.execute(
+            "SELECT id AS item, ref, kind, state FROM items WHERE state!='done' AND substr(ref, 1, ?)=? ORDER BY id", mine)]
+        self._show_steps(log + open_, "item")
+        return {"board": store.get_meta(self.db, "board_id"), "connector": who, "prefix": self.connectors[who],
+                "log": log, "open": open_}
+
     # -- reading
 
     def do_board(self, who):
@@ -596,8 +767,10 @@ class Team:
             i["idle_minutes"] = int((now - i["updated_at"]) / 60)
         done = [dict(r) for r in self.db.execute(
             "SELECT id, owner, title, evidence FROM items WHERE state='done' AND updated_at>? ORDER BY id", (now - 86400,))]
-        self._show_steps(items + done, now - 86400)
-        return {"paused": bool(store.get_meta(self.db, "paused")), "items": items, "done_in_the_last_day": done, "rules": [dict(r) for r in self.db.execute("SELECT id, text FROM rules WHERE active=1 ORDER BY id")]}
+        self._show_steps(items + done)
+        return {"paused": bool(store.get_meta(self.db, "paused")), "quiet_connectors": self._quiet(), "items": items,
+                "done_in_the_last_day": done,
+                "rules": [dict(r) for r in self.db.execute("SELECT id, text FROM rules WHERE active=1 ORDER BY id")]}
 
     def do_start(self, who):
         """What a member reads first in every run: the news, the rules, and what waits on them."""
@@ -627,7 +800,8 @@ class Team:
         said = self.db.execute(
             """SELECT id, text, asked, about FROM feedback WHERE response IS NULL AND (owner=? OR (owner IS NULL AND
                (asked IS NULL OR asked=? OR at<?)))""", (who, who, now - self.review_s)).fetchall()
-        return {"paused": board["paused"], "read_up_to": rows[-1]["id"] if rows else last[0] if last else 0,
+        return {"paused": board["paused"], "quiet_connectors": board["quiet_connectors"],
+                "read_up_to": rows[-1]["id"] if rows else last[0] if last else 0,
                 "rules": [r["text"] for r in board["rules"]], "waiting_on_you": {
             f"{self.person}_said": [dict(r) for r in said],
             "check_these_updates": [dict(r) for r in check],
@@ -647,6 +821,7 @@ class Team:
 
     READS = ("board", "start", "finish", "outbox", "sent", "log")
     RELAY = ("heard", "answered", "drop_rule", "pause", "add")
+    CARRIES = ("add", "outside_note", "outside_close", "outside_log")
 
     def handle(self, who: str, verb: str, args: dict) -> dict:
         method = getattr(self, f"do_{verb}", None)
@@ -654,6 +829,10 @@ class Team:
             raise Refused(f"unknown request {verb!r}")
         if self.members[who].get("relay") and verb not in (*self.READS, *self.RELAY):
             raise Refused("the relay passes messages; it does not take part")
+        if who in self.connectors and verb not in self.CARRIES:
+            raise Refused(f"{who} is a connector: it carries facts with {', '.join(self.CARRIES)} and takes no part in the work")
+        if who not in self.connectors and verb.startswith("outside_"):
+            raise Refused("only a connector can do that")
         with store.write(self.db):
             if verb not in self.READS and who in self.workers:
                 if store.get_meta(self.db, "paused"):
@@ -661,6 +840,8 @@ class Team:
                 recent = self.db.execute("SELECT COUNT(*) FROM log WHERE member=? AND at>?", (who, self.clock() - 3600))
                 if recent.fetchone()[0] >= self.hourly_writes:
                     raise Refused("you have written too much this hour; stop and let another member look")
+            if who in self.connectors:
+                self._calling(who, verb)
             self.settle()
             try:
                 return method(who, **args)
@@ -687,6 +868,7 @@ def load_settings(path: Path) -> dict:
     uids = [m["uid"] for m in settings["members"].values()]
     if len(set(uids)) != len(uids):
         raise Refused("two members share an account, so the board cannot tell them apart")
+    roles(settings["members"])
     return settings
 
 

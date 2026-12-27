@@ -580,11 +580,14 @@ socket = "/run/team/board.sock"
 lease_minutes = 60                     # work with no note for this long returns to the team
 review_minutes = 10                    # how long an update waits for a second member
 daily_updates = 6                      # ordinary updates a day; urgent ones have hourly_urgent (4)
+connector_quiet_minutes = 15           # a connector silent for this long is named on the board
 
 [team.members]
 watch = { uid = 2001, outside = true }  # may read text written by strangers
 fix   = { uid = 2002 }
+desk  = { uid = 2003, checks = false }  # a script: shares ordinary work, never checks a finding
 gate  = { uid = 2009, relay = true }    # your chat bridge: passes messages, takes no part
+mbr   = { uid = 2010, connector = "mbr" }  # carries facts to and from an outside record, takes no part
 ```
 
 ```sh
@@ -602,6 +605,7 @@ workboard team finish read_up_to=118                    # last call of every run
 | Ask you to choose | `ask item= question= options="Go back \| Wait"`. The item waits for your answer. A second question must say why it is a different decision |
 | Tell you something | `draft`, then another member uses `agree` or `object`. The author may `revise` or `withdraw` |
 | Answer you | `pick`, then `respond how=answer`, `do`, `rule` or `disagree` |
+| Carry facts to and from a record kept elsewhere | Only a connector: `add ref=<prefix>:...`, `outside_note`, `outside_close`, `outside_log`. See [Connectors](#connectors) |
 
 **A finding passes two four-eyes checks.** A problem a member finds is an item of kind `finding`. It needs evidence in `details` and, in `impact`, what a user sees or loses. The board holds it to four steps and decides who may do each from the account at the socket, never from a name in the request:
 
@@ -622,11 +626,36 @@ workboard team reopen item=7 seen="build 413: still empty after the second resta
 
 One member cannot fill both sides of either check under any verb: a finding cannot be taken by, handed to or offered to the member who may not do its next step. `start` and `board` show each finding's step in plain words, such as "finding, waiting for a check by someone other than watch", "validated by care, to fix" and "fixed by fix, waiting for confirmation by someone other than fix". A finding that waits for a second member and was offered to nobody is listed at once, under `nobody_has_these`, for every member who may do that step. One that was offered to a member is listed for the others after `unowned_minutes` (30), like any work nobody picked up.
 
+**Some members never check.** A member account that is a script, such as a mail desk or a release tool, is not a second pair of eyes. Give it `checks = false`. It still adds, takes, notes, hands over and closes ordinary work. It may report a finding, and it may build a fix from a spec. `validate`, `refute`, `confirm` and `reopen` are refused for it. It cannot take a finding that waits for a check or a confirmation, and such a finding is never offered to it, handed to it or listed for it. Its own finding still needs a check by a member who may check. When it found the problem, the fix is offered to the validator for confirmation, or to nobody when the validator built the fix. The relay and connectors never check, whatever their settings say. A team in which fewer than two members may check is refused when its settings are loaded, because a finding could never pass.
+
 **Updates are agreed before you see them.** A draft is posted when a second member has checked it. An objection holds it until the author revises it. If they still disagree when `review_minutes` runs out, you get the update with the objection beside it. `urgent=yes` posts at once, marked as unchecked, and the check follows as a second message.
 
 **What you say has an effect.** One member answers; if you addressed someone, that member goes first. A request becomes an item with an owner. Messages are short (`message_length`, 400 characters). A correction becomes a rule that every member reads at the start of every run until you drop it. A member may disagree with you once on a subject, with a reason, and then does what you decided.
 
 The relay uses `heard`, `answered`, `pause`, `drop_rule`, `outbox`, `sent` and `log`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.
+
+### Connectors
+
+A connector is an account that carries facts between the board and a record kept elsewhere, such as incidents and customer cases. It is a member entry with `connector = "<prefix>"`. The prefix is a short lower-case word, and two connectors cannot share one. A connector is not a worker. Nothing can be offered or handed to it, it is never one of the two members of a four-eyes check, and it is not the relay. Every verb except these four is refused for it:
+
+| Verb | Does |
+|---|---|
+| `add kind= title= ref=<prefix>:... [details=] [outside=] [to=] [again=yes]` | Brings a record in as an item. The ref is required and starts with the connector's own prefix. `kind=finding` is refused: a member who sees a problem in a record adds the finding. A record whose item was closed is refused unless the connector says `again=yes`, which it does when the record came back. The board remembers this, also when the connector lost its own memory |
+| `outside_note ref= text= [outside=]` | Adds news from the record to the log of the open item with that ref. It changes nothing else on the item: not its owner, state, next step, lease or any four-eyes fact. `item=<number>` in place of `ref=` names one exact item, open or closed |
+| `outside_close ref= reason=` | The party that owns the record closed it, so the open item closes with `reason` as its evidence, whoever holds it and whatever its step |
+| `outside_log [after=<log id>]` | What members did with the items whose ref starts with the connector's prefix, oldest first and at most 200 at a time, with each item's ref, kind and state and, for a finding, its step and facts. It also lists which of those items are open, and gives the board's own name. It never returns text from outside, the connector's own entries, or anything about an item of another prefix or without a ref |
+
+Three rules follow.
+
+- **News is not a check.** `outside_note` cannot move a finding. A signal that recovered is a note on the item, and a second member still has to validate, confirm or refute it.
+- **Whoever owns the record outranks the board.** `outside_close` closes the item as closed outside. None of `validated_by`, `fixed_by` and `confirmed_by` is filled in, and `board` and `start` say so in words, for example "finding, closed outside (mbr) before it was confirmed". A question that waited on the item is withdrawn, and you get one line saying that it needs no answer.
+- **A member may link an item of their own to a record** by giving it a ref with the connector's prefix, for example a finding with `ref=mbr:case:...`. The connector then carries news and closure for it as for any other item. One open item per ref still holds.
+
+Text a stranger wrote goes in `outside=`. It is stored apart and withheld from members without `outside = true`, as it is for any item.
+
+A pause does not stop a connector. Facts still come in while the team is paused, and the members read them when you resume. A connector has its own hourly limit, `connector_hourly_writes` (600), so one that loops is stopped. Reading `outside_log` is never limited. The board's own housekeeping (posting agreed updates, freeing work nobody moves) runs on a connector's call as on any other, and does nothing in the connector's name.
+
+**A connector that stops is visible.** The board records when each connector last made a call it accepted. `start` and `board` return `quiet_connectors`: one sentence for each connector that has not called for `connector_quiet_minutes` (15), or that has never called since the board first saw it under its prefix. That first time is kept in the database, so restarting the board does not hide a connector that never started. A refused call is not a sign of life.
 
 ## Moving to another machine
 

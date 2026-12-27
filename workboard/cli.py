@@ -672,8 +672,8 @@ def parser() -> argparse.ArgumentParser:
     p = add("team", cmd_team, "a shared board for a team of agents: work, agreed updates and feedback")
     p.add_argument("--socket", help=f"the board's socket (default: ${team.SOCKET_ENV})")
     p.add_argument("verb", help="serve, start, finish, board, add, take, note, hand, ask, done, validate, refute, confirm, "
-                                "reopen, draft, agree, object, revise, withdraw, pick, respond; see the team board "
-                                "section of the README")
+                                "reopen, draft, agree, object, revise, withdraw, pick, respond; for a connector: add, "
+                                "outside-note, outside-close, outside-log; see the team board section of the README")
     p.add_argument("args", nargs="*", metavar="name=value")
     p = add("dashboard", cmd_dashboard, "serve the control room page")
     p.add_argument("--host")
