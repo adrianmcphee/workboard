@@ -483,6 +483,7 @@ The dashboard binds to `127.0.0.1`. Every write needs a token that only the serv
 | `workboard interventions [--json]` | Decisions waiting on a human |
 | `workboard events` | The event log |
 | `workboard team <verb> [name=value ...]` | A shared board for a team of agents that does more than write code; see [The team board](#the-team-board) |
+| `workboard team connect mbr <settings.toml> [--once] [--dry-run]` | Carry facts between the team board and Move Big Rocks; see [Connecting Move Big Rocks](#connecting-move-big-rocks) |
 | `workboard dashboard` | Serve the control room page |
 
 Lowering `--slots` never kills an agent: the extra workers finish their current task and exit. `workboard down --now` stops agents mid-task, and their tasks continue later as takeovers.
@@ -657,6 +658,103 @@ A pause does not stop a connector. Facts still come in while the team is paused,
 
 **A connector that stops is visible.** The board records when each connector last made a call it accepted. `start` and `board` return `quiet_connectors`: one sentence for each connector that has not called for `connector_quiet_minutes` (15), or that has never called since the board first saw it under its prefix. That first time is kept in the database, so restarting the board does not hide a connector that never started. A refused call is not a sign of life.
 
+### Connecting Move Big Rocks
+
+`workboard team connect mbr <settings.toml>` runs a connector between the board and one Move Big Rocks workspace. It is optional, and the board works unchanged without it. It is a separate process under its own account. That account is the board's connector member, and it is the only place the Move Big Rocks credential lives.
+
+The two sides are not equal. Move Big Rocks owns the incident, the issue or the case, the text customers and applications wrote, whether a signal fires, and the resolve, which a person approves there. The board owns who works on it, the next step, the four-eyes checks, the fix spec and the evidence.
+
+| Direction | What happens there | What the connector does here |
+|---|---|---|
+| In | An incident, an issue or a case is new, or came back | Adds one board item with ref `mbr:incident:<id>`, `mbr:issue:<id>` or `mbr:case:<id>` |
+| In | Its signal, status or severity changed while its item is open | Adds news to the item with `outside_note`. Nothing else on the item changes |
+| In | It was resolved or closed there by a person | Closes the open item with `outside_close`, recorded as closed outside |
+| Out | A member took a step on a linked item | Writes one internal note on the case: who did what, on which item, their words, and the finding's step |
+| Out | A linked item was closed by the team | Proposes to resolve the case, with the closing evidence as the reason. A person approves it in Move Big Rocks |
+
+Three rules hold whatever the settings say.
+
+1. **Move Big Rocks never moves a finding through a four-eyes step.** A signal that recovered is news on the item. A second member still has to confirm.
+2. **The board never resolves a case and never answers a customer.** The connector writes internal notes and proposes. It never approves, replies, assigns or sets a status.
+3. **A person outranks both.** When the case is resolved or closed in Move Big Rocks, the open item closes as closed outside, with none of the four-eyes facts filled in.
+
+```toml
+# /etc/team-mbr/mbr.toml
+[mbr]
+command = "mbr"                            # the Move Big Rocks command-line tool, on PATH or as a full path
+url = "https://api.mbr.example.com"
+workspace = "00000000-0000-4000-8000-000000000000"
+token_file = "/etc/team-mbr/token"         # mode 600, owned by the connector's account
+state = "/var/lib/team-mbr/state.json"     # the connector's memory; its folder also holds short-lived input files
+socket = "/run/team/board.sock"
+poll_seconds = 60
+max_new = 5                                # new items a round, the most severe first, then the oldest
+write_back = ["take", "validate", "refute", "fixed", "confirm", "reopen", "done"]
+propose_resolve = true
+timeout_seconds = 30                       # for each call of the mbr tool
+
+[mbr.incidents]                            # each becomes an item of kind incident
+environments = ["production"]
+to = "watch"                               # the member new items are offered to; leave out to offer them to nobody
+
+[mbr.issues]                               # each becomes an item of kind incident
+levels = ["error", "fatal"]
+to = "watch"
+
+[mbr.cases]                                # each becomes an item of kind support
+statuses = ["new", "open"]
+to = "care"
+```
+
+Leave a table out and that kind is not read. `write_back` may also name `add`, `note`, `hand` and `ask`.
+
+**What comes in.** A record becomes an item when it is active, no open item has its ref, and it is new or came back. An incident is active while its case is not resolved or closed. A case is active in one of `statuses`. An issue is active while it is unresolved at one of `levels`. A record came back when the signal of an incident fires again after it recovered or was unknown, when the case of an incident is open again after it was resolved or closed, when a case is back in one of `statuses`, or when an issue is unresolved again at one of `levels`. A record whose item the team closed is not raised again while it stays as it was. The board holds that too: it refuses a second item for a closed one unless the connector says the record came back, so a lost state file does not bring closed work back. The connector acts on the signal, the status and the severity only. A new revision or a later time of change is not news, so its own notes never come back as changes.
+
+- At most `max_new` new items come in each round. The rest wait for the next round.
+- On the first run the unresolved issues that are already there become one item of kind `chore` with ref `mbr:issues:backlog` and a count for each level. From then on a new issue comes in on its own.
+- A canary incident never comes in. The case that belongs to an incident comes in with its incident, not a second time.
+- A member may link an item of their own, for example a finding with `ref=mbr:case:<id>`. The connector then carries news, closure and notes for it.
+- Closure comes only from a status the connector read: resolved or closed, for an issue resolved. A record that is missing from a list is read on its own before anything is concluded. One that Move Big Rocks no longer shows closes nothing; the item gets one line saying so.
+- A list of which a page failed is not used at all in that round. Incidents, issues and cases fail apart.
+
+**What reaches the board as text.** Titles and details are built from structured fields only, each through a short list of allowed characters and a length limit, for example `Incident: production api, critical, firing`. What a stranger wrote, such as the subject and description of a case or the title of an issue, goes only into `outside=`, which the board keeps apart and shows only to members with `outside = true`. Email addresses, phone numbers, full postcodes and credentials are masked in it first. The contact and the assignee of a case never reach the board. When Move Big Rocks fails, the board gets a short code and never the words of the other side.
+
+**What goes out.** For each step named in `write_back` on an item linked to an incident or a case, the connector writes one note on the case. Each write is prepared and then proposed with the key `workboard-<board>-<log entry>`, where `<board>` is the board's own name, so the same step is never written twice. A note is cut at 8192 bytes with a line that says so. When `done` closes an ordinary item, or `confirm` or `refute` closes a finding, it also proposes `case.resolve` under the key `workboard-<board>-<log entry>-resolve`, and says so on the item. When the signal still fires, the reason says that too. The connector moves on in the board's log only when a write is known to be there. After a timeout or a lost answer it sends the same proposal again in the next round, word for word and under the same key. When Move Big Rocks refuses a write for good, the item gets a line that says so and the connector moves on. Items linked to an issue are passed over, because an issue has no case to write on.
+
+**Running it.** Give the connector an account of its own and make it a connector member of the board:
+
+```toml
+# team.toml
+[team.members]
+mbr = { uid = 2010, connector = "mbr" }
+```
+
+```ini
+# /etc/systemd/system/team-mbr.service
+[Service]
+User=team-mbr
+StateDirectory=team-mbr
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/workboard team connect mbr /etc/team-mbr/mbr.toml
+Restart=on-failure
+RestartPreventExitStatus=2
+```
+
+Exit code 2 means the settings, the credential file or the state file cannot be used, so a restart would not help. The account must be allowed to open the board's socket, like every other member.
+
+The token file must be a plain file with mode 600 that belongs to that account, or the connector does not start. It names the file and never shows what is in it. The token reaches the `mbr` tool only as `MBR_TOKEN` in the environment of each call, next to `MBR_URL` and `MBR_WORKSPACE_ID`. It is never on a command line, in the state file, in the output or on the board. The file is read again each round, so a new token needs no restart. What is proposed goes through a file of mode 600 in the folder of the state file, removed after the call.
+
+In Move Big Rocks, the agent the token belongs to needs to read incidents, issues and cases, and `case:write` for notes and proposals. Do not give it permission to reply to customers or to approve operations. The connector never asks for either, and without the permission a mistake cannot do it.
+
+- `--once` runs one round and exits with 0 when it worked and with 1 when it did not.
+- `--dry-run` reads Move Big Rocks and prints, as JSON, what a round would add, note and close, and any write that is still waiting. It does not ask the board, write to Move Big Rocks or touch the state file. It works from what the last real round knew of the board, so it cannot show what members did since. It exits with 1 when a read failed.
+
+**When it stops or fails.** A failed round never ends the connector. It prints one line for each round, such as `mbr connector: failed (auth), added 0, noted 0, closed 0, wrote 0`, with one of six codes: `auth`, `unreachable`, `unsupported`, `contract`, `board` or `other`. After a refused credential, or after three failed rounds in a row, it adds one board item of kind `incident` with ref `mbr:connector:down` and the code. When a round works again it adds a line to that item. A member closes it. If the connector cannot reach the board at all, or is not running, the board says so itself in `quiet_connectors`. The connector refuses to start, with exit code 2 and a sentence that says why, only when its settings, its credential file or its state file cannot be used, or when another connector already holds the same state file. `SIGTERM` stops it after the round that is under way.
+
+The state file is the connector's memory: the board's name and the connector's prefix, its place in the board's log (`cursor`), what it last saw of each record (`seen`), whether the first issues were counted (`baselined`), a write that is under way (`writing`), the count of failed rounds, the code of an outage it reported (`down`), the refs that had an open item (`open`) and a round counter (`turn`). Keep it. Without it the connector reads the board's log from the start. Move Big Rocks then refuses each write it already has under its key, so nothing is written twice, but it takes a while.
+
+**What it does not do.** It does not reply to customers. It does not approve, cancel or carry out an operation. It does not assign cases or set their status. It does not write to issues or incidents. It does not raise an unchanged record again. It asks on a timer; Move Big Rocks does not push to it. It reads one workspace.
+
 ## Moving to another machine
 
 Run the delivery queue on one host at a time. Use the source host for steps 1–4.
@@ -682,7 +780,7 @@ Run the delivery queue on one host at a time. Use the source host for steps 1–
 python3 -m unittest discover -s tests -t .
 ```
 
-The suite drives the real worker loop against temporary git repositories with a stand-in agent, so it needs git and no network.
+The suite drives the real worker loop against temporary git repositories with a stand-in agent, and the Move Big Rocks connector against a real board server with a stand-in `mbr` tool, so it needs git and no network.
 
 ## Contributing and security
 

@@ -10,7 +10,7 @@ import shlex
 from pathlib import Path
 import sys
 
-from . import __version__, activity, audits, builds, compile_queue, config, control, dashboard, directives, interventions, movecheck, queue, store, tasks, team, template, train, usage, worker
+from . import __version__, activity, audits, builds, compile_queue, config, control, dashboard, directives, interventions, mbr, movecheck, queue, store, tasks, team, template, train, usage, worker
 
 
 def _open(args: argparse.Namespace):
@@ -514,6 +514,10 @@ def cmd_team(args: argparse.Namespace) -> int:
         settings = team.load_settings(Path(args.args[0] if args.args else "team.toml"))
         print(f"{team.Team(Path(settings['db']), settings).verify_log()} entries hold")
         return 0
+    if args.verb == "connect":
+        if len(args.args) != 2 or args.args[0] != "mbr":
+            raise ValueError("write it as: workboard team connect mbr <settings.toml> [--once] [--dry-run]")
+        return mbr.connect(Path(args.args[1]), once=args.once, dry_run=args.dry_run)
     reply = team.request(args.verb.replace("-", "_"), team_fields(args.args), args.socket)
     print(json.dumps(reply, indent=2, ensure_ascii=False))
     return 0
@@ -671,9 +675,12 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--json", action="store_true")
     p = add("team", cmd_team, "a shared board for a team of agents: work, agreed updates and feedback")
     p.add_argument("--socket", help=f"the board's socket (default: ${team.SOCKET_ENV})")
+    p.add_argument("--once", action="store_true", help="with connect: run one round and stop")
+    p.add_argument("--dry-run", action="store_true", help="with connect: read, print what would be done, and change nothing")
     p.add_argument("verb", help="serve, start, finish, board, add, take, note, hand, ask, done, validate, refute, confirm, "
                                 "reopen, draft, agree, object, revise, withdraw, pick, respond; for a connector: add, "
-                                "outside-note, outside-close, outside-log; see the team board section of the README")
+                                "outside-note, outside-close, outside-log; connect mbr <settings.toml> runs the Move Big "
+                                "Rocks connector; see the team board section of the README")
     p.add_argument("args", nargs="*", metavar="name=value")
     p = add("dashboard", cmd_dashboard, "serve the control room page")
     p.add_argument("--host")
