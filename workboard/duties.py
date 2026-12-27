@@ -212,10 +212,21 @@ class Duties:
         other = row["standin"] if who == row["owner"] else row["owner"]
         gap = self._open_for(f"duty:{row['id']}")
         if gap:  # the other one had it first: now it is everybody's
-            self._change(gap["id"], **({"offered_to": None} if gap["offered_to"] == who else {}))
+            self._change(gap["id"], details=f"{gap['details']}\n{who.capitalize()} cannot do it either: {because}", next=self._steps(row, nobody=True),
+                         **({"offered_to": None} if gap["offered_to"] == who else {}))
             self._log(who, "cannot", f"item {gap['id']}", because)
             return {"item": gap["id"]}
-        return {"item": self._raise("gap", f"{who.capitalize()} cannot do: {row['title']}", because, f"duty:{row['id']}", other, who)}
+        return {"item": self._raise("gap", f"{who.capitalize()} cannot do: {row['title']}", f"{because}\nWhat to look at: {row['what']}",
+                                    f"duty:{row['id']}", other, who, self._steps(row))}
+
+    @staticmethod
+    def _steps(row: sqlite3.Row, nobody: bool = False) -> str:
+        """What closes a gap, in the words of the command: whoever gets the item has not seen how the duty works."""
+        look = f'did duty={row["id"]} saw="..."'
+        if nobody:
+            return (f"Whoever can: take this item, look, then {look}. Then settle who does it from now on: propose ... replaces={row['id']}. "
+                    "When none of you can, ask for what is missing.")
+        return f'Look yourself, then {look}, which closes this. When you cannot either: cannot duty={row["id"]} because="..."'
 
     # -- changing who does what
 
@@ -259,7 +270,7 @@ class Duties:
                             (old["key"], old["seed"], old["last_at"], old["last_by"], old["last_saw"], row["id"]))
         self.db.execute("UPDATE duties SET state='active', owner=?, standin=?, active_at=? WHERE id=?",
                         (owner, standin, self.clock(), row["id"]))
-        said = f"{owner.capitalize()} now looks after this: {row['title']}. {standin.capitalize()} stands in. Why: {row['why']}"
+        said = f"{owner.capitalize()} now looks after \"{row['title']}\", with {standin.capitalize()} as stand-in. Why: {row['why']}"
         self._log(who, "accept", f"duty {row['id']}", said)
         self._post(who, said, f"duty {row['id']}")
         gap = self._open_for(f"duty:{old['id']}") if old else None
@@ -325,10 +336,10 @@ class Duties:
 
     # -- what the board does by itself
 
-    def _raise(self, kind: str, title: str, details: str, ref: str, to: str | None, who: str = BOARD) -> int:
+    def _raise(self, kind: str, title: str, details: str, ref: str, to: str | None, who: str = BOARD, steps: str = "") -> int:
         now = self.clock()
-        id_ = self.db.execute("""INSERT INTO items (kind,title,details,ref,offered_to,created_by,created_at,updated_at)
-                                 VALUES (?,?,?,?,?,?,?,?)""", (kind, title[:200], details, ref, to, who, now, now)).lastrowid
+        id_ = self.db.execute("""INSERT INTO items (kind,title,details,ref,offered_to,next,created_by,created_at,updated_at)
+                                 VALUES (?,?,?,?,?,?,?,?,?)""", (kind, title[:200], details, ref, to, steps, who, now, now)).lastrowid
         self._log(who, "add", f"item {id_}", f"{title}\n{details}")
         return id_
 
@@ -349,7 +360,7 @@ class Duties:
             if self._attended(row["owner"]) or self._attended(row["standin"]):  # before either ever worked, the team is still being set up
                 last = f"last done {self._clock_text(row['last_at'])} by {row['last_by']}" if row["last_at"] else "never done"
                 self._raise("gap", f"Nobody did: {row['title']}", f"{row['what']}\nIt is {row['owner']}'s, {row['standin']} stands in; {last}.",
-                            f"duty:{row['id']}", None)
+                            f"duty:{row['id']}", None, steps=self._steps(row, nobody=True))
 
     def _absent(self, now: float) -> None:
         """One item for each time a member stops, offered to the first colleague who can work. With nobody left who

@@ -145,6 +145,16 @@ class Gaps(WithDuties):
         gap = self.do("fix", "add", kind="gap", title="Nobody reads the store reviews", details="No duty names them.")["item"]
         self.assertEqual([i["id"] for i in self.waits("watch", "nobody_has_these")], [gap])
 
+    def test_a_gap_says_what_to_look_at_and_how_to_close_it(self) -> None:
+        self.do("watch", "cannot", duty=1, because="The tool refuses my key.")
+        offered, = self.waits("growth", "offered_to_you")
+        self.assertRegex(offered["details"], r"^The tool refuses my key\.\nWhat to look at: \S")
+        self.assertIn('did duty=1 saw="..."', offered["next"])
+        self.do("growth", "cannot", duty=1, because="Mine is refused as well.")
+        gap, = self.do("gate", "board")["items"]
+        self.assertIn("Growth cannot do it either: Mine is refused as well.", gap["details"])
+        self.assertIn("propose ... replaces=1", gap["next"])
+
     def test_the_boards_own_refs_cannot_be_written_by_a_member_or_a_connector(self) -> None:
         for ref in ("duty:1", "member:watch"):
             with self.assertRaisesRegex(Refused, "the board adds those itself"):
@@ -194,7 +204,7 @@ class Changing(WithDuties):
         self.assertEqual(self.waits("growth", "proposed_duties"), [])
         self.assertEqual(self.do("fix", "accept", duty=3), {"duty": 3, "owner": "fix", "standin": "growth"})
         self.assertEqual(self.due("fix"), [3])
-        self.assertEqual(self.posts(), ["fix: Fix now looks after this: Is the website right on a phone?. Growth stands in. "
+        self.assertEqual(self.posts(), ["fix: Fix now looks after \"Is the website right on a phone?\", with Growth as stand-in. "
                                         "Why: Posters send people there and nobody looked."])
 
     def test_nobody_gives_themselves_a_duty_alone(self) -> None:
