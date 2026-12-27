@@ -304,7 +304,11 @@ class Team(duties.Duties):
         return {"item": item}
 
     def do_hand(self, who, item, to, need):
-        self._own(who, item)
+        row = self._row("items", item)
+        if row["state"] == "open" and row["offered_to"] in (who, None):
+            self._second(who, item)  # passing on what nobody has yet needs the same rights as taking it
+        else:
+            self._own(who, item)
         step, barred = self._step(self._open_finding(item))
         others = [w for w in (self.checkers if step in ("check", "confirm") else self.workers) if w not in (who, barred)]
         if to not in others:
@@ -393,7 +397,7 @@ class Team(duties.Duties):
         self._at(who, item, "check")
         if to and to not in self.workers:
             raise Refused(f"offer it to one of {', '.join(self.workers)}")
-        checked, spec = self._text(checked, "what you checked", 300), self._text(spec, "the fix spec")
+        checked, spec = self._text(checked, "what you checked", 500), self._text(spec, "the fix spec")
         self._record(item, validated_by=who, checked=checked, spec=spec, validated_at=self.clock())
         self._change(item, state="open", owner=None, offered_to=to or None, next="build the fix from the spec", lease_until=None)
         self._log(who, "validate", f"item {item}", f"checked: {checked}\nspec: {spec}" + (f"\noffered to {to}" if to else ""))

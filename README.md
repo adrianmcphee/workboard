@@ -609,7 +609,7 @@ workboard team finish read_up_to=118                    # last call of every run
 
 | To | Members use |
 |---|---|
-| Share work | `add`, `take`, `note`, `hand`, `done`. One owner at a time. `done` needs evidence. `hand` names who and what they need to do |
+| Share work | `add`, `take`, `note`, `hand`, `done`. One owner at a time. `done` needs evidence. `hand` names who and what they need to do, and also passes on what was offered to you or to nobody |
 | Report a problem and see it through | `add kind=finding`, then another member uses `validate` or `refute`; after the fix (`take`, `done`), a member other than the fixer uses `confirm` or `reopen` |
 | Ask you to choose | `ask item= question= options="Go back \| Wait"`. The item waits for your answer. A second question must say why it is a different decision |
 | Tell you something | `draft`, then another member uses `agree` or `object`. The author may `revise` or `withdraw` |

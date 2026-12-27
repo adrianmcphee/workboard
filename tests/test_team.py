@@ -137,6 +137,17 @@ class Work(Board):
         self.assertEqual(self.do("fix", "start")["waiting_on_you"]["offered_to_you"][0]["next"],
                          "a test and a fix for release 1.2")
 
+    def test_what_was_offered_to_you_or_to_nobody_is_passed_on_without_taking_it(self) -> None:
+        item = self.do("watch", "add", kind="gap", title="Nobody reads the reviews")["item"]
+        self.do("watch", "hand", item=item, to="growth", need="look at them")
+        with self.assertRaisesRegex(team.Refused, "not yours"):
+            self.do("watch", "hand", item=item, to="fix", need="it is Growth's now")
+        self.do("growth", "hand", item=item, to="fix", need="build a reader")
+        self.assertEqual(self.do("fix", "start")["waiting_on_you"]["offered_to_you"][0]["next"], "build a reader")
+        self.do("fix", "take", item=item, next="build it")
+        with self.assertRaisesRegex(team.Refused, "not yours"):
+            self.do("growth", "hand", item=item, to="watch", need="somebody works on it")
+
     def test_new_work_can_be_offered_to_a_member_at_once(self) -> None:
         self.do("watch", "add", kind="fix", title="Crash on save", to="fix")
         self.assertEqual(self.do("fix", "start")["waiting_on_you"]["offered_to_you"][0]["title"], "Crash on save")
@@ -464,7 +475,7 @@ class Findings(Board):
 
     def test_one_account_cannot_fill_both_sides_of_a_check(self) -> None:
         item = self.found()
-        with self.assertRaisesRegex(Refused, "not yours"):
+        with self.assertRaisesRegex(Refused, "you found item 1"):
             self.do("watch", "hand", item=item, to="watch", need="check my own finding")
         self.do("growth", "take", item=item, next="repeat the steps")
         with self.assertRaisesRegex(Refused, "hand over to one of fix$"):
