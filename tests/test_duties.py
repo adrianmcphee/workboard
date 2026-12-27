@@ -297,6 +297,7 @@ class Attendance(WithDuties):
         self.later(0.5)
         self.assertEqual(self.open_items(), [("incident", "Watch cannot work: its plan is empty", "member:watch", "growth")])
         self.assertIn("cannot work since", self.do("fix", "start")["colleagues"]["watch"])
+        self.assertRegex(self.do("gate", "board")["items"][0]["details"], r'stand-ins until it is back: "[^"]+\?"(, "[^"]+")*\.$')
         self.assertEqual(self.due("growth"), [1], "no three hours of waiting for somebody who is known to be away")
         self.do("watch", "finish", read_up_to=0)
         self.assertEqual(self.open_items(), [])

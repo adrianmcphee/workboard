@@ -377,7 +377,7 @@ class Duties:
             able = [c for c in self.checkers if c != name and self._can_work(c, now)]
             owns = [r["title"] for r in self._active() if r["owner"] == name]
             self._raise("incident", what, f"Since {self._clock_text(since)}. Its duties go to their stand-ins until it is back: "
-                        + ("; ".join(owns) or "none") + ".", f"member:{name}", able[0] if able else None)
+                        + (", ".join(f'"{title}"' for title in owns) or "none") + ".", f"member:{name}", able[0] if able else None)
             if not able and not store.get_meta(self.db, "nobody_can_work"):
                 store.set_meta(self.db, "nobody_can_work", "yes")
                 self._post(BOARD, f"Nobody on the team can work now. {what}. Nobody looks after anything until this is solved.",
