@@ -32,6 +32,8 @@ import secrets
 import socket
 import socketserver
 import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import struct
 import sys
 import threading
@@ -82,6 +84,10 @@ CREATE TABLE IF NOT EXISTS updates (
   urgent INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1, deadline REAL NOT NULL,
   state TEXT NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','posted','withdrawn')),
   created_at REAL NOT NULL, posted_at REAL);
+CREATE TABLE IF NOT EXISTS update_items (
+  update_id INTEGER PRIMARY KEY REFERENCES updates(id), item INTEGER NOT NULL REFERENCES items(id));
+CREATE INDEX IF NOT EXISTS updates_by_item ON update_items(item);
+CREATE TABLE IF NOT EXISTS briefing_entries (update_id INTEGER PRIMARY KEY REFERENCES updates(id), day TEXT);
 CREATE TABLE IF NOT EXISTS views (
   update_id INTEGER NOT NULL REFERENCES updates(id), revision INTEGER NOT NULL, member TEXT NOT NULL,
   view TEXT NOT NULL CHECK (view IN ('agree','object')), reason TEXT NOT NULL, at REAL NOT NULL,
@@ -103,6 +109,7 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE TABLE IF NOT EXISTS log (
   id INTEGER PRIMARY KEY, at REAL NOT NULL, member TEXT NOT NULL, action TEXT NOT NULL,
   subject TEXT NOT NULL, body TEXT NOT NULL, outside TEXT, hash TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS history_by_item ON log(subject,id);
 CREATE TABLE IF NOT EXISTS seen (member TEXT PRIMARY KEY, log_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS connectors (
   member TEXT PRIMARY KEY, prefix TEXT NOT NULL, first_seen REAL NOT NULL, last_call REAL);
@@ -127,6 +134,8 @@ def roles(members: dict[str, dict]) -> tuple[dict[str, str], list[str], list[str
     The relay and the connectors never work or check. A team in which fewer than two members may check is refused."""
     connectors: dict[str, str] = {}
     for name, member in members.items():
+        if not isinstance(member.get("watch_incidents", False), bool):
+            raise Refused(f"{name}: watch_incidents is true or false")
         if not isinstance(member.get("checks", True), bool):
             raise Refused(f"{name}: checks is true or false")
         if "connector" not in member:
@@ -150,6 +159,11 @@ def roles(members: dict[str, dict]) -> tuple[dict[str, str], list[str], list[str
     return connectors, workers, checkers
 
 
+MESSAGES = """SELECT p.*, COALESCE(u.item, q.item) AS item FROM posts p
+              LEFT JOIN update_items u ON p.about='update '||u.update_id
+              LEFT JOIN questions q ON p.about='question '||q.id """
+
+
 class Team(duties.Duties):
     """Every rule of the board, over one database. `who` is always a proven identity."""
 
@@ -171,6 +185,14 @@ class Team(duties.Duties):
         self.unowned_s = float(settings.get("unowned_minutes", 30)) * 60
         self.incident_s = float(settings.get("incident_minutes", 10)) * 60
         self.remind_s = float(settings.get("remind_hours", 24)) * 3600
+        self.briefing = settings.get("briefing_at", "")
+        if self.briefing:
+            if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self.briefing):
+                raise Refused("briefing_at needs a time like 08:30")
+            try:
+                self.zone = ZoneInfo(settings.get("briefing_timezone", "UTC"))
+            except (ZoneInfoNotFoundError, ValueError):
+                raise Refused("unknown briefing_timezone") from None
         self.daily_updates = int(settings.get("daily_updates", 6))
         self.hourly_writes = int(settings.get("hourly_writes", 60))
         self.hourly_urgent = int(settings.get("hourly_urgent", 4))
@@ -547,11 +569,21 @@ class Team(duties.Duties):
 
     # -- updates: what the team agrees to tell the person
 
-    def do_draft(self, who, text, evidence, urgent=False):
+    def do_draft(self, who, text, evidence, urgent=False, item=None):
+        if item is not None:
+            target = self._row("items", item)
+            if target["kind"] != "incident":
+                raise Refused("link an update to an incident")
+            item = target["id"]
         text = self._public(text, "the update", self.length)
         evidence = self._text(evidence, "evidence")
         now = self.clock()
-        if not urgent and self._posted_today() >= self.daily_updates:
+        if item is not None and self.db.execute("""
+                SELECT 1 FROM update_items i JOIN updates u ON i.update_id=u.id WHERE i.item=?
+                AND u.state!='withdrawn' AND u.text=? AND u.urgent=? AND u.created_at>?""",
+                (item, text, int(bool(urgent)), now - 86400)).fetchone():
+            raise Refused("this incident already has that update")
+        if not urgent and self._posted_today(item) >= self.daily_updates:
             raise Refused("the team has used today's updates; put it in tomorrow's morning message")
         if urgent and self.db.execute("SELECT COUNT(*) FROM updates WHERE urgent=1 AND created_at>?",
                                       (now - 3600,)).fetchone()[0] >= self.hourly_urgent:
@@ -559,14 +591,18 @@ class Team(duties.Duties):
         id_ = self.db.execute(
             "INSERT INTO updates (author,text,evidence,urgent,deadline,created_at) VALUES (?,?,?,?,?,?)",
             (who, text, evidence, int(bool(urgent)), now + self.review_s, now)).lastrowid
+        if item is not None:
+            self.db.execute("INSERT INTO update_items VALUES (?,?)", (id_, item))
+            self._log(who, "draft", f"item {item}", f"update {id_}")
         self._log(who, "draft", f"update {id_}", text)
         if urgent:
             self._publish(self._row("updates", id_), "Not yet checked by a second member.")
         return {"update": id_}
 
-    def _posted_today(self) -> int:
+    def _posted_today(self, item=None) -> int:
         midnight = time.mktime((*time.localtime(self.clock())[:3], 0, 0, 0, 0, 0, -1))
-        return self.db.execute("SELECT COUNT(*) FROM updates WHERE urgent=0 AND posted_at>=?", (midnight,)).fetchone()[0]
+        return self.db.execute("""SELECT COUNT(*) FROM updates u LEFT JOIN update_items i ON i.update_id=u.id
+            WHERE u.urgent=0 AND u.posted_at>=? AND i.item IS ?""", (midnight, item)).fetchone()[0]
 
     def _view(self, who, update, view, reason):
         row = self._row("updates", update)
@@ -580,8 +616,10 @@ class Team(duties.Duties):
             raise Refused(f"you already answered this version: {already['view']}")
         if row["state"] == "posted" and view == "object":
             reason = self._public(reason, "the correction", 300)
-            self._post(who, f"Correction to {row['author']}'s update: {reason}", f"update {update}", bool(row["urgent"]))
-        elif row["state"] == "posted" and row["urgent"]:
+            pending = self.db.execute("SELECT 1 FROM briefing_entries WHERE update_id=? AND day IS NULL", (update,)).fetchone()
+            if not pending:
+                self._post(who, f"Correction to {row['author']}'s update: {reason}", f"update {update}", bool(row["urgent"]))
+        elif row["state"] == "posted" and row["urgent"] and not self.briefing:
             self._post(who, f"I checked {row['author'].capitalize()}'s update and it holds.", f"update {update}")
         self.db.execute("INSERT INTO views VALUES (?,?,?,?,?,?)", (update, row["revision"], who, view, reason, self.clock()))
         self._log(who, view, f"update {update}", reason)
@@ -614,8 +652,48 @@ class Team(duties.Duties):
 
     def _publish(self, row: sqlite3.Row, footer: str) -> None:
         self.db.execute("UPDATE updates SET state='posted', posted_at=? WHERE id=?", (self.clock(), row["id"]))
-        self._post(row["author"], f"{row['text']}\n{footer}", f"update {row['id']}", bool(row["urgent"]))
+        if self.briefing and not row["urgent"] and not self.db.execute(
+                "SELECT 1 FROM update_items WHERE update_id=?", (row["id"],)).fetchone():
+            self.db.execute("INSERT INTO briefing_entries VALUES (?,NULL)", (row["id"],))
+        else:
+            self._post(row["author"], f"{row['text']}\n{footer}", f"update {row['id']}", bool(row["urgent"]))
         self._log(row["author"], "post", f"update {row['id']}", footer)
+
+    def _brief(self, now):
+        """One local date per transaction. A late start reports today's state without replaying missed days."""
+        local = datetime.fromtimestamp(now, self.zone)
+        day = local.date().isoformat()
+        if local.strftime("%H:%M") < self.briefing or day <= store.get_meta(self.db, "briefed"):
+            return
+        opened, unowned, closed = self.db.execute(
+            """SELECT COUNT(*) FILTER (WHERE state!='done'), COUNT(*) FILTER (WHERE state='open'),
+               COUNT(*) FILTER (WHERE state='done' AND updated_at>?) FROM items WHERE kind='incident'""",
+            (now - 86400,)).fetchone()
+        waiting = self.db.execute("SELECT COUNT(*) FROM questions WHERE answer IS NULL").fetchone()[0]
+        lines = [f"Operations · {day}", f"Incidents: {opened} open ({unowned} unclaimed), {closed} closed in 24h.",
+                 f"Waiting for your decision: {waiting}."]
+        if self._quiet():
+            lines.append("Monitoring incomplete. A connector has stopped reporting.")
+        if store.get_meta(self.db, "paused"):
+            lines.append("The team is paused.")
+        entries = self.db.execute("""
+            SELECT u.* FROM updates u JOIN briefing_entries b ON b.update_id=u.id
+            WHERE b.day IS NULL AND u.created_at>=? AND EXISTS
+              (SELECT 1 FROM views v WHERE v.update_id=u.id AND v.revision=u.revision AND view='agree')
+            AND NOT EXISTS (SELECT 1 FROM views v WHERE v.update_id=u.id AND v.revision=u.revision AND view='object')
+            ORDER BY u.posted_at DESC, u.id DESC""", (now - 90000,))
+        included = set()
+        for row in entries:
+            line = f"{row['author'].capitalize()}: {row['text']}"
+            if row["author"] not in included and sum(map(len, lines)) + len(line) < 3700:
+                lines.append(line)
+                included.add(row["author"])
+                self.db.execute("UPDATE briefing_entries SET day=? WHERE update_id=?", (day, row["id"]))
+        if not included:
+            lines.append("No reviewed team report available. Service health is unconfirmed.")
+        self._post(duties.BOARD, "\n".join(lines), "briefing")
+        self._log(duties.BOARD, "briefing", day, f"{len(included)} reviewed contributions")
+        store.set_meta(self.db, "briefed", day)
 
     def settle(self) -> None:
         """Post what is agreed or out of time, free work nobody is moving, and turn a duty nobody did into work."""
@@ -637,6 +715,9 @@ class Team(duties.Duties):
         for row in self.db.execute("SELECT * FROM items WHERE state='doing' AND lease_until<?", (now,)).fetchall():
             self._change(row["id"], state="open", owner=None, lease_until=None)
             self._log(row["owner"], "lapse", f"item {row['id']}", f"no note since taking it; was: {row['next']}")
+
+        if self.briefing:
+            self._brief(now)
 
     # -- feedback: what the person says, and how the team responds
 
@@ -722,7 +803,10 @@ class Team(duties.Duties):
 
     def do_outbox(self, who):
         self._relay(who)
-        return {"posts": [dict(r) for r in self.db.execute("SELECT * FROM posts WHERE sent_at IS NULL ORDER BY urgent DESC, id")]}
+        rows = self.db.execute(MESSAGES + """WHERE p.sent_at IS NULL AND
+            (p.about!='briefing' OR p.id=(SELECT MAX(id) FROM posts WHERE about='briefing'))
+            ORDER BY p.urgent DESC, p.id""")
+        return {"board": store.get_meta(self.db, "board_id"), "posts": [dict(r) for r in rows]}
 
     def do_sent(self, who, post):
         self._relay(who)
@@ -821,6 +905,26 @@ class Team(duties.Duties):
 
     # -- reading
 
+    def do_history(self, who, item, before=None):
+        """Recover one handover from the board without exposing the outside-text column."""
+        row = dict(self._row("items", item))
+        self._show_steps([row])
+        events = self.db.execute("""SELECT id, at, member, action, body FROM log
+            WHERE subject=? AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 51""", (f"item {row['id']}", before, before)).fetchall()
+        questions = self.db.execute("SELECT * FROM questions WHERE item=? ORDER BY id DESC LIMIT 10", (item,))
+        messages = self.db.execute(MESSAGES + "WHERE COALESCE(u.item, q.item)=? ORDER BY p.id DESC LIMIT 10", (item,))
+        return {"item": row, "timeline": [dict(r) for r in events[:50]],
+                "before": events[49]["id"] if len(events) > 50 else None,
+                "questions": [dict(r) for r in questions], "messages": [dict(r) for r in messages]}
+
+    def _incident_changes(self, who):
+        """Wake a subscriber or holder on new facts, even while the item's owner and next step stay the same."""
+        return [dict(r) for r in self.db.execute("""
+            SELECT i.id AS item, MAX(l.id) AS id FROM items i JOIN log l ON l.subject='item '||i.id
+            WHERE i.kind='incident' AND i.state!='done' AND (i.owner=? OR ?)
+            AND l.action IN ('add','outside_note') GROUP BY i.id ORDER BY i.id""",
+            (who, bool(self.members[who].get("watch_incidents"))))]
+
     def do_board(self, who):
         now = self.clock()
         items = [dict(r) for r in self.db.execute("SELECT * FROM items WHERE state!='done' ORDER BY state, id")]
@@ -853,7 +957,7 @@ class Team(duties.Duties):
                 entry["step_now"] = steps[r["subject"]]
             news.append(entry)
         check = self.db.execute(
-            """SELECT id, author, text, evidence, state FROM updates u WHERE author!=? AND (state='draft' OR
+            """SELECT id, author, text, evidence, state, i.item FROM updates u LEFT JOIN update_items i ON i.update_id=u.id WHERE author!=? AND (state='draft' OR
                (state='posted' AND urgent=1 AND posted_at>?)) AND NOT EXISTS
                (SELECT 1 FROM views v WHERE v.update_id=u.id AND v.revision=u.revision AND v.member=?)""",
             (who, now - 86400, who)).fetchall()
@@ -867,6 +971,7 @@ class Team(duties.Duties):
                 "read_up_to": rows[-1]["id"] if rows else last[0] if last else 0,
                 "rules": [r["text"] for r in board["rules"]], "waiting_on_you": {
             f"{self.person}_said": [dict(r) for r in said],
+            "incident_changes": self._incident_changes(who),
             "check_these_updates": [dict(r) for r in check],
             "objections_to_yours": [dict(r) for r in objected],
             "offered_to_you": [i for i in board["items"] if i["offered_to"] == who],
@@ -889,7 +994,7 @@ class Team(duties.Duties):
         self._ran(who)
         return {}
 
-    READS = ("board", "start", "finish", "failed", "outbox", "sent", "log")
+    READS = ("board", "history", "start", "finish", "failed", "outbox", "sent", "log")
     RELAY = ("heard", "answered", "drop_rule", "drop_duty", "pause", "add")
     CARRIES = ("add", "outside_note", "outside_close", "outside_log")
 

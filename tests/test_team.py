@@ -742,7 +742,7 @@ class Connector(Board):
             ("withdraw", {"update": update, "reason": "x"}), ("pick", {"feedback": said}),
             ("respond", {"feedback": said, "how": "answer", "text": "x"}), ("heard", {"text": "yes, approved"}),
             ("answered", {"question": 1, "choice": 1}), ("drop_rule", {"rule": 1}), ("pause", {"on": "yes"}),
-            ("log", {}), ("outbox", {}), ("sent", {"post": 1}), ("board", {}), ("start", {}), ("finish", {"read_up_to": 1}),
+            ("history", {"item": item}), ("log", {}), ("outbox", {}), ("sent", {"post": 1}), ("board", {}), ("start", {}), ("finish", {"read_up_to": 1}),
             ("unask", {"question": 1, "reason": "x"}), ("did", {"duty": 1, "saw": "x"}), ("cannot", {"duty": 1, "because": "x"}),
             ("propose", {"title": "x", "what": "x", "owner": "watch", "standin": "fix", "hours": 24, "why": "x"}),
             ("accept", {"duty": 1}), ("decline", {"duty": 1, "reason": "x"}), ("drop_duty", {"duty": 1}), ("failed", {"why": "x"}))
@@ -1280,6 +1280,82 @@ class Socket(unittest.TestCase):
     def test_an_unknown_account_is_refused(self) -> None:
         with self.assertRaisesRegex(Refused, "not on the team"):
             team.request("board", {}, self.serve(os.getuid() + 1000))
+
+
+class Briefing(Board):
+    extra = {"briefing_at": "00:00", "briefing_timezone": "Europe/Amsterdam"}
+    more = {"link": {"uid": 12, "connector": "mbr"}, "guard": {"uid": 13, "watch_incidents": True}}
+
+    def posts(self):
+        return self.do("gate", "outbox")["posts"]
+
+    def test_one_local_day_one_brief_including_only_checked_public_words(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        self.now = datetime(2026, 3, 28, 8, 29, tzinfo=ZoneInfo("Europe/Amsterdam")).timestamp()
+        self.settings["briefing_at"] = "08:30"
+        self.restart()
+        self.do("watch", "add", kind="incident", title="internal detail", outside="untrusted")
+        self.do("watch", "draft", text="Payments checked", evidence="private evidence")
+        self.do("fix", "agree", update=1, checked="reviewed")
+        self.do("growth", "draft", text="unchecked claim", evidence="draft")
+        self.assertEqual(self.posts(), [])
+        self.now += 60
+        self.restart()
+        brief, = self.posts()
+        self.assertIn("Payments checked", brief["text"])
+        self.assertIn("1 open", brief["text"])
+        for secret in ("internal detail", "untrusted", "private evidence", "unchecked claim"):
+            self.assertNotIn(secret, brief["text"])
+        self.assertFalse(brief["urgent"])
+        self.restart()
+        self.assertEqual(self.posts(), [brief])
+        self.now += 23 * 3600  # daylight saving started, and yesterday's brief never went out
+        tomorrow, = self.posts()
+        self.assertNotEqual(tomorrow["id"], brief["id"])
+        self.assertNotIn("Payments checked", tomorrow["text"])
+        self.assertNotIn("unchecked claim", tomorrow["text"])
+        self.do("gate", "sent", post=tomorrow["id"])
+        self.now += 4 * 86400
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_incident_survives_restart_news_and_decisions_share_one_item(self):
+        self.do("link", "add", kind="incident", title="Queue", ref="mbr:incident:1", outside="stranger")
+        self.do("watch", "take", item=1, next="inspect queue")
+        self.do("watch", "draft", item=1, urgent=True, text="Deliveries delayed", evidence="queue")
+        self.do("growth", "agree", update=1, checked="yes")
+        self.do("watch", "ask", item=1, question="Pause?", options="yes|no")
+        self.do("fix", "object", update=1, reason="Only uploads delayed")
+        self.do("link", "outside_note", item=1, text="New alert", outside="stranger")
+        self.restart()
+        history = self.do("fix", "history", item=1)
+        self.assertNotIn("stranger", str(history))
+        self.assertEqual(history["item"]["next"], "inspect queue")
+        self.assertEqual(history["timeline"][0]["body"], "New alert")
+        self.assertEqual(history["questions"][0]["text"], "Pause?")
+        self.assertEqual(len(history["messages"]), 3)
+        posts = [p for p in self.posts() if p["about"] != "briefing"]
+        self.assertEqual([p["item"] for p in posts], [1, 1, 1])
+        self.assertTrue(self.do("gate", "outbox")["board"])
+        self.assertTrue(self.do("guard", "start")["waiting_on_you"]["incident_changes"])
+        with self.assertRaises(Refused):
+            self.do("link", "history", item=1)
+        with self.assertRaises(Refused):
+            self.do("watch", "draft", item=999, text="invalid", evidence="no")
+
+    def test_incident_updates_are_bounded_and_cannot_be_replayed_by_the_next_shift(self):
+        self.do("watch", "add", kind="incident", title="queue")
+        for update in (1, 2):
+            text = f"Queue delay {update} minutes"
+            self.do("watch", "draft", item=1, text=text, evidence="clock")
+            self.do("growth", "agree", update=update, checked="source")
+            with self.assertRaisesRegex(Refused, "already"):
+                self.do("fix", "draft", item=1, text=text, evidence="again")
+        with self.assertRaisesRegex(Refused, "used"):
+            self.do("fix", "draft", item=1, text="3 minutes", evidence="clock")
+        self.do("fix", "draft", text="daily", evidence="clock")
+        self.do("watch", "draft", item=1, text="Service stopped", evidence="down", urgent=True)
+        self.assertEqual(len([p for p in self.posts() if p["item"]]), 3)
 
 
 if __name__ == "__main__":

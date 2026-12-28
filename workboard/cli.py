@@ -501,7 +501,7 @@ def team_fields(pairs: list[str]) -> dict[str, object]:
         key, equals, value = pair.partition("=")
         if not equals:
             raise ValueError(f"write {pair!r} as name=value")
-        whole = key in ("item", "update", "feedback", "post", "rule", "question", "choice", "read_up_to", "after")
+        whole = key in ("item", "update", "feedback", "post", "rule", "question", "choice", "read_up_to", "after", "before")
         fields[key] = int(value) if whole and value.isdigit() else value == "yes" if key == "urgent" else value
     return fields
 
@@ -677,7 +677,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--socket", help=f"the board's socket (default: ${team.SOCKET_ENV})")
     p.add_argument("--once", action="store_true", help="with connect: run one round and stop")
     p.add_argument("--dry-run", action="store_true", help="with connect: read, print what would be done, and change nothing")
-    p.add_argument("verb", help="serve, start, finish, board, add, take, note, hand, ask, done, validate, refute, confirm, "
+    p.add_argument("verb", help="serve, start, finish, board, history, add, take, note, hand, ask, done, validate, refute, confirm, "
                                 "reopen, draft, agree, object, revise, withdraw, pick, respond; for a connector: add, "
                                 "outside-note, outside-close, outside-log; connect mbr <settings.toml> runs the Move Big "
                                 "Rocks connector; see the team board section of the README")

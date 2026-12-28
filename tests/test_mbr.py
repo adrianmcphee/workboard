@@ -154,7 +154,7 @@ class Records(unittest.TestCase):
                          (12, 8, ["Alert00", "Alert02", "Alert04", "Alert03"]))
         self.assertEqual(mbr.alerts(shown()), mbr.Alerts((), 0))
         self.assertEqual(mbr.alerts(shown(alert("QueueDepth", status=None))).named, (("QueueDepth", "unknown"),))
-        for odd in ({}, {"evidence": {}}, {"evidence": {"signals": {"items": "none"}}}, {"evidence": {"signals": []}}, None):
+        for odd in ({}, {"evidence": {"signals": {"items": [], "next": "more"}}}, {"evidence": {}}, {"evidence": {"signals": {"items": "none"}}}, {"evidence": {"signals": []}}, None):
             with self.subTest(odd=odd), self.assertRaises(mbr.Failure) as caught:
                 mbr.alerts(odd)
             self.assertEqual(caught.exception.code, "contract")
@@ -275,7 +275,7 @@ class Decisions(unittest.TestCase):
          {"caseStatus": "resolved", "signalState": "recovered"}, {"signalState": "recovered"}, True, "close"),
         ("a case closed outside while its item is open", "incident", {"caseStatus": "closed", "signalState": "recovered"}, {}, True, "close"),
         ("a case closed outside whose signal is unknown, while its item is open", "incident",
-         {"caseStatus": "closed", "signalState": "unknown"}, {}, True, "close"),
+         {"caseStatus": "closed", "signalState": "unknown"}, {}, True, "note"),
         ("an incident with an open item, unchanged", "incident", {}, {}, True, "nothing"),
         ("an incident with an open item, only its revision changed", "incident", {"revision": "12"}, {}, True, "nothing"),
         ("an item a member linked to an incident, seen for the first time", "incident", {}, None, True, "nothing"),
@@ -332,8 +332,8 @@ class Decisions(unittest.TestCase):
         self.assertEqual((plan.close, plan.note[0][1]), ([], "Move Big Rocks: the case status went from new to resolved. This is news "
                                                              "from outside, not a check. The signal still fires, so the item stays open."))
 
-    def test_an_incident_is_closed_only_when_its_case_is_and_its_signal_does_not_fire(self) -> None:
-        for status, signal, closed in (("resolved", "recovered", True), ("closed", "recovered", True), ("resolved", "unknown", True),
+    def test_an_incident_is_closed_only_when_its_case_is_and_its_signal_recovered(self) -> None:
+        for status, signal, closed in (("resolved", "recovered", True), ("closed", "recovered", True), ("resolved", "unknown", False),
                                        ("resolved", "firing", False), ("closed", "firing", False), ("open", "recovered", False),
                                        ("new", "firing", False), ("", "recovered", False)):
             now = {"status": status, "signal": signal, "severity": "critical", "case": uid(101)}
@@ -949,6 +949,19 @@ class Live(unittest.TestCase):
               alert("Latency.p95", "resolved"), alert("High CPU on host"))
     LISTED = "Alerts: DiskFull is firing, QueueDepth is firing, Latency.p95 is resolved, WorkerDown is resolved, and 1 more."
 
+    def test_a_second_alert_on_a_still_firing_incident_reaches_the_same_item_once(self):
+        self.incident_in()
+        self.signals(1, alert("QueueDepth"))
+        self.round()
+        self.signals(1, alert("QueueDepth"), alert("DiskFull"))
+        for _ in range(10):
+            self.round()
+        note, = self.log("outside_note")
+        self.assertEqual(note["subject"], "item 1")
+        self.assertIn("DiskFull is firing", note["body"])
+        self.assertEqual(len(self.items()), 1)
+        self.assertNotIn(SECRET, str(self.state()))
+
     def test_an_incident_item_says_which_alerts_it_is_about(self) -> None:
         self.incident_in()
         self.signals(1, *self.ALERTS)
@@ -987,7 +1000,7 @@ class Live(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.round()["noted"], [])
         self.assertEqual((len(self.log("outside_note")), len(self.shows()), [i["title"] for i in before]),
-                         (1, 3, ["Incident: production api, critical, firing"]))  # said once, as news: the item is not rewritten
+                         (1, 4, ["Incident: production api, critical, firing"]))  # fifth round rechecked, one note
 
     def test_an_item_from_before_alert_names_is_told_them_once(self) -> None:
         ref = f"mbr:incident:{uid(1)}"
