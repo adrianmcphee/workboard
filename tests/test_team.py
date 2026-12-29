@@ -1281,6 +1281,10 @@ class Socket(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "not on the team"):
             team.request("board", {}, self.serve(os.getuid() + 1000))
 
+    def test_a_request_the_board_stops_reading_still_gets_its_reason(self) -> None:
+        with self.assertRaisesRegex(Refused, "the request is too long"):
+            team.request("add", {"kind": "chore", "title": "x" * 4_000_000}, self.serve(os.getuid()))
+
 
 class Briefing(Board):
     extra = {"briefing_at": "00:00", "briefing_timezone": "Europe/Amsterdam"}

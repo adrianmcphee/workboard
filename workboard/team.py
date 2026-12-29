@@ -1068,9 +1068,9 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         try:
             who = self.server.names.get(peer_uid(self.connection))
+            line = self.rfile.readline(MAX_REQUEST + 1)  # before any answer, or the caller loses it while still asking
             if who is None:
                 raise Refused("this account is not on the team")
-            line = self.rfile.readline(MAX_REQUEST + 1)
             if len(line) > MAX_REQUEST:
                 raise Refused("the request is too long")
             request = json.loads(line)
@@ -1105,9 +1105,17 @@ def request(verb: str, args: dict, path: str | None = None) -> dict:
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(15)
         conn.connect(path)
-        conn.sendall(json.dumps({"verb": verb, "args": args}).encode() + b"\n")
+        try:
+            conn.sendall(json.dumps({"verb": verb, "args": args}).encode() + b"\n")
+        except TimeoutError:
+            raise
+        except OSError:
+            pass  # refused before all of it was read; the answer says why
         with conn.makefile() as reader:
-            reply = json.loads(reader.readline())
+            answer = reader.readline()
+    if not answer:
+        raise Refused("the board closed the connection without an answer")
+    reply = json.loads(answer)
     if "refused" in reply:
         raise Refused(reply["refused"])
     return reply["ok"]
