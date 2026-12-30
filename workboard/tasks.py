@@ -8,7 +8,7 @@ import sqlite3
 import time
 
 from . import queue, store
-from .config import Config
+from .config import Config, TAG_RE
 
 _ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 
@@ -51,10 +51,21 @@ def parse(path: Path) -> dict[str, object]:
         value = fields.get(key, [])
         return [str(v) for v in value] if isinstance(value, list) else [str(value)] if value else []
 
+    requires: list[str] = []
+    for raw_tag in listing("requires"):
+        tag = raw_tag.strip().lower()
+        if not TAG_RE.fullmatch(tag):
+            raise TaskError(f"{path}: invalid requires tag {raw_tag!r}")
+        if tag not in requires:
+            requires.append(tag)
+    raw_item = fields.get("team_item")
+    team_item = int(str(raw_item)) if raw_item not in (None, "") else None
+
     return {
         "id": task_id, "title": str(fields["title"]), "priority": int(str(fields.get("priority", 100))),
         "harness": str(fields.get("harness", "")) or None, "lease_min": int(str(fields.get("lease_min", 0))),
-        "paths": listing("paths"), "depends_on": listing("depends_on"), "brief_path": str(path),
+        "paths": listing("paths"), "depends_on": listing("depends_on"), "requires": requires,
+        "team_item": team_item, "brief_path": str(path),
     }
 
 
@@ -62,15 +73,21 @@ def upsert(conn: sqlite3.Connection, cfg: Config, task: dict[str, object], sourc
     """Insert a new task or refresh the definition of an existing one; never touches its progress."""
     lease = int(task.get("lease_min") or 0) or cfg.default_lease_min
     row = conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task["id"],)).fetchone()
+    requires = [str(t).strip().lower() for t in (task.get("requires") or []) if str(t).strip()]  # type: ignore[union-attr]
+    for tag in requires:
+        if not TAG_RE.fullmatch(tag):
+            raise TaskError(f"invalid requires tag {tag!r}")
+    team_item = int(task["team_item"]) if task.get("team_item") is not None else None  # type: ignore[arg-type]
     values = (task["title"], int(task.get("priority", 100)), task.get("harness"), lease,
-              json.dumps(task.get("paths", [])), json.dumps(task.get("depends_on", [])), task["brief_path"])
+              json.dumps(task.get("paths", [])), json.dumps(task.get("depends_on", [])),
+              json.dumps(requires), team_item, task["brief_path"])
     if row:
         conn.execute("UPDATE tasks SET title=?, priority=?, harness_pref=?, lease_min=?, paths_json=?, "
-                     "depends_json=?, brief_path=? WHERE task_id=?", (*values, task["id"]))
+                     "depends_json=?, requires_json=?, team_item=?, brief_path=? WHERE task_id=?", (*values, task["id"]))
         return False
     conn.execute(
-        "INSERT INTO tasks (title, priority, harness_pref, lease_min, paths_json, depends_json, brief_path, "
-        "task_id, branch, source, status, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'BLOCKED',?)",
+        "INSERT INTO tasks (title, priority, harness_pref, lease_min, paths_json, depends_json, requires_json, team_item, "
+        "brief_path, task_id, branch, source, status, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'BLOCKED',?)",
         (*values, task["id"], f"{cfg.branch_prefix}{task['id']}", source, now))
     store.event(conn, "system", "task_added", str(task["id"]), str(task["title"]), now)
     return True
@@ -102,19 +119,21 @@ def sync(conn: sqlite3.Connection, cfg: Config, now: float | None = None) -> dic
 
 
 def add(conn: sqlite3.Connection, cfg: Config, task_id: str, title: str, brief: str, priority: int = 100,
-        paths: list[str] | None = None, depends_on: list[str] | None = None, harness: str | None = None,
-        actor: str = "human", now: float | None = None) -> str:
+        paths: list[str] | None = None, depends_on: list[str] | None = None, requires: list[str] | None = None,
+        team_item: int | None = None, harness: str | None = None, actor: str = "human",
+        now: float | None = None) -> str:
     """Create a task that has no file in the repository; its brief lives in the state directory."""
     with store.write(conn):
         insert(conn, cfg, task_id, title, brief, priority=priority, paths=paths, depends_on=depends_on,
-               harness=harness, actor=actor, now=now)
+               requires=requires, team_item=team_item, harness=harness, actor=actor, now=now)
         queue._refresh(conn, cfg, now or time.time())
     return task_id
 
 
 def insert(conn: sqlite3.Connection, cfg: Config, task_id: str, title: str, brief: str, priority: int = 100,
-           paths: list[str] | None = None, depends_on: list[str] | None = None, harness: str | None = None,
-           actor: str = "human", now: float | None = None) -> str:
+           paths: list[str] | None = None, depends_on: list[str] | None = None, requires: list[str] | None = None,
+           team_item: int | None = None, harness: str | None = None, actor: str = "human",
+           now: float | None = None) -> str:
     """Create a file-less task inside the caller's transaction (see `add` for the standalone form)."""
     if not _ID.fullmatch(task_id):
         raise TaskError(f"id {task_id!r} must be lowercase letters, digits, dot, dash or underscore")
@@ -125,7 +144,8 @@ def insert(conn: sqlite3.Connection, cfg: Config, task_id: str, title: str, brie
     brief_path.parent.mkdir(parents=True, exist_ok=True)
     brief_path.write_text(brief, encoding="utf-8")
     upsert(conn, cfg, {"id": task_id, "title": title, "priority": priority, "harness": harness,
-                       "paths": paths or [], "depends_on": depends_on or [], "brief_path": str(brief_path)},
+                       "paths": paths or [], "depends_on": depends_on or [], "requires": requires or [],
+                       "team_item": team_item, "brief_path": str(brief_path)},
            "queue", now)
     store.event(conn, actor, "task_created", task_id, title, now)
     return task_id

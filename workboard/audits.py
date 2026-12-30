@@ -32,14 +32,14 @@ import time
 import uuid
 
 from . import gitops, queue, store, tasks
-from .config import Config
+from .config import Config, TAG_RE
 
 SEVERITY_PRIORITY = {"P0": 1100, "P1": 1000, "P2": 300}
 SEVERITIES = tuple(SEVERITY_PRIORITY)
 OPEN = ("open", "reopened")
 LIVE = ("open", "reopened", "fix-scheduled", "fixed", "wont-fix-proposed")
 KIND_ORDER = {"verify": 0, "slice": 1, "checklist": 2, "triage": 3}
-_CLEAR = ("lease_owner=NULL, lease_harness=NULL, lease_token=NULL, lease_pid=NULL, "
+_CLEAR = ("lease_owner=NULL, lease_host=NULL, lease_harness=NULL, lease_token=NULL, lease_pid=NULL, "
           "heartbeat_expires_at=NULL, deadline_at=NULL")
 
 
@@ -127,8 +127,18 @@ def parse_checklist(path: Path) -> dict[str, object]:
         raise AuditError(f"{path}: id {check_id!r} must be lowercase letters, digits, dot, dash or underscore")
     if not body.strip():
         raise AuditError(f"{path}: the checklist is empty")
+    raw_req = fields.get("requires", [])
+    req_items = [str(v) for v in raw_req] if isinstance(raw_req, list) else ([str(raw_req)] if raw_req else [])
+    requires: list[str] = []
+    for item in req_items:
+        tag = item.strip().lower()
+        if not TAG_RE.fullmatch(tag):
+            raise AuditError(f"{path}: invalid requires tag {item!r}")
+        if tag not in requires:
+            requires.append(tag)
     return {"id": check_id, "title": str(fields.get("title") or check_id), "body": body.strip(),
-            "resource": str(fields.get("resource") or "") or None, "lease_min": int(str(fields.get("lease_min") or 0)),
+            "resource": str(fields.get("resource") or "") or None, "requires": requires,
+            "lease_min": int(str(fields.get("lease_min") or 0)),
             "quick": str(fields.get("quick", "false")).lower() == "true"}
 
 
@@ -178,18 +188,18 @@ second fix for a cause whose fix is still in flight.
 # ------------------------------------------------------------------ opening an audit
 
 def _insert_job(conn: sqlite3.Connection, cfg: Config, audit_id: str, kind: str, subject: str, title: str,
-                brief: str, *, resource: str | None = None, avoid: str | None = None, status: str = "READY",
-                lease_min: int = 0, now: float) -> str:
+                brief: str, *, resource: str | None = None, requires: list[str] | None = None,
+                avoid: str | None = None, status: str = "READY", lease_min: int = 0, now: float) -> str:
     job_id = f"{audit_id}-{kind}-{subject}"
     evidence = audit_dir(cfg, audit_id) / f"{kind}-{subject}"
     evidence.mkdir(parents=True, exist_ok=True)
     brief_path = evidence / "brief.md"
     brief_path.write_text(brief, encoding="utf-8")
     conn.execute(
-        "INSERT INTO audit_jobs (job_id, audit_id, kind, subject, title, brief_path, evidence_dir, resource, avoid_harness, "
-        "status, lease_min, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (job_id, audit_id, kind, subject, title, str(brief_path), str(evidence), resource, avoid, status,
-         lease_min or cfg.audit_lease_min, now))
+        "INSERT INTO audit_jobs (job_id, audit_id, kind, subject, title, brief_path, evidence_dir, resource, "
+        "requires_json, avoid_harness, status, lease_min, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (job_id, audit_id, kind, subject, title, str(brief_path), str(evidence), resource,
+         json.dumps(requires or []), avoid, status, lease_min or cfg.audit_lease_min, now))
     store.event(conn, "system", "audit_job_added", subject if kind == "slice" else None, job_id, now)
     return job_id
 
@@ -248,16 +258,20 @@ def open_audit(cfg: Config, conn: sqlite3.Connection, *, sha: str | None = None,
         for f in fixed:
             by_task.setdefault(f["task_id"], []).append(f)
         for task_id, items in sorted(by_task.items()):
+            t_req_row = conn.execute("SELECT requires_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            t_req = store.loads(t_req_row[0]) if t_req_row else []
             _insert_job(conn, cfg, audit_id, "verify", task_id, f"Verify {len(items)} fix(es) on {task_id}",
-                        _verify_brief(items), now=now)
+                        _verify_brief(items), requires=t_req, now=now)
         if not quick and cfg.audit_per_slice:
             for row in new_slices:
-                title = conn.execute("SELECT title FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()[0]
-                _insert_job(conn, cfg, audit_id, "slice", row["task_id"], f"Audit slice: {title}",
-                            _slice_brief(conn, row["task_id"], sha), avoid=row["author_harness"], now=now)
+                trow = conn.execute("SELECT title, requires_json FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+                _insert_job(conn, cfg, audit_id, "slice", row["task_id"], f"Audit slice: {trow['title']}",
+                            _slice_brief(conn, row["task_id"], sha), requires=store.loads(trow["requires_json"]),
+                            avoid=row["author_harness"], now=now)
         for check in lists:
             _insert_job(conn, cfg, audit_id, "checklist", str(check["id"]), str(check["title"]),
                         f"## Checklist: {check['title']}\n\n{check['body']}\n", resource=check["resource"],  # type: ignore[arg-type]
+                        requires=list(check.get("requires") or []),  # type: ignore[arg-type]
                         lease_min=int(check["lease_min"]), now=now)  # type: ignore[arg-type]
         _insert_job(conn, cfg, audit_id, "triage", "findings", "Triage the findings", TRIAGE_BRIEF, status="BLOCKED", now=now)
         store.event(conn, "system", "audit_opened", None, f"{audit_id} at {sha[:9]}", now)
@@ -282,12 +296,16 @@ def untriaged(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def _refresh(conn: sqlite3.Connection, cfg: Config, now: float, alive=queue.pid_alive) -> None:
+    revoked = {str(r[0]) for r in conn.execute("SELECT host_id FROM hosts WHERE revoked=1").fetchall()}
     for row in conn.execute("SELECT * FROM audit_jobs WHERE status='CLAIMED'").fetchall():
-        if (row["heartbeat_expires_at"] or 0) < now:
+        remote_host = row["lease_host"]
+        if remote_host and remote_host in revoked:
+            why = "host_revoked"
+        elif (row["heartbeat_expires_at"] or 0) < now:
             why = "heartbeat_lost"
         elif (row["deadline_at"] or 0) < now:
             why = "lease_expired"
-        elif not alive(row["lease_pid"]):
+        elif not remote_host and not alive(row["lease_pid"]):
             why = "worker_gone"
         else:
             continue
@@ -310,11 +328,19 @@ def _refresh(conn: sqlite3.Connection, cfg: Config, now: float, alive=queue.pid_
 
 def claim(conn: sqlite3.Connection, cfg: Config, harness: str, worker: str, pid: int, *,
           usage_verdict: dict[str, object] | None = None, job_id: str | None = None,
-          now: float | None = None, alive=queue.pid_alive) -> dict[str, object]:
+          now: float | None = None, alive=queue.pid_alive,
+          host_id: str = "", host_tags: list[str] | None = None) -> dict[str, object]:
     """Hand one audit job to a worker. Defers to urgent fix tasks so a P0 fix is never queued behind audits."""
     now = now or _now()
+    tags_set = set(host_tags if host_tags is not None else cfg.effective_tags)
     with store.write(conn):
         _refresh(conn, cfg, now, alive)
+        if host_id:
+            hrow = conn.execute("SELECT draining, revoked FROM hosts WHERE host_id=?", (host_id,)).fetchone()
+            if hrow and hrow["revoked"]:
+                return {"claimed": False, "reason": "host_revoked"}
+            if hrow and hrow["draining"] and not job_id:
+                return {"claimed": False, "reason": "host_draining"}
         cool = conn.execute("SELECT cooldown_until FROM harness_state WHERE harness=?", (harness,)).fetchone()
         if cool and cool[0] > now:
             return {"claimed": False, "reason": "harness_cooldown"}
@@ -337,6 +363,14 @@ def claim(conn: sqlite3.Connection, cfg: Config, harness: str, worker: str, pid:
         rows = (conn.execute("SELECT * FROM audit_jobs WHERE job_id=? AND status='READY'", (job_id,)).fetchall() if job_id else
                 conn.execute("SELECT * FROM audit_jobs WHERE status='READY'").fetchall())
         rows = [r for r in rows if not r["resource"] or r["resource"] not in held]
+        refused_requires = False
+        matched_rows = []
+        for r in rows:
+            if queue.satisfies_requires(store.loads(r["requires_json"]), tags_set):
+                matched_rows.append(r)
+            else:
+                refused_requires = True
+        rows = matched_rows
         if not job_id and rows and queue.finish_only(conn):
             rows = [r for r in rows if r["attempts"] > 0]  # finish-only: take over started jobs, start none
             if not rows:
@@ -355,19 +389,24 @@ def claim(conn: sqlite3.Connection, cfg: Config, harness: str, worker: str, pid:
                         "mode": scoped["mode"], "message": scoped["message"]}
             rows = kept
         if not rows:
-            return {"claimed": False, "reason": "no_audit_work"}
+            return {"claimed": False, "reason": "host_requirements" if refused_requires else "no_audit_work"}
         row = min(rows, key=lambda r: (r["avoid_harness"] == harness, KIND_ORDER.get(r["kind"], 9), r["audit_id"], r["job_id"]))
         token = str(uuid.uuid4())
-        conn.execute("UPDATE audit_jobs SET status='CLAIMED', attempts=attempts+1, lease_owner=?, lease_harness=?, lease_token=?, "
-                     "lease_pid=?, claimed_at=?, heartbeat_expires_at=?, deadline_at=?, updated_at=? WHERE job_id=?",
-                     (worker, harness, token, pid, now, now + cfg.heartbeat_ttl_s, now + int(row["lease_min"]) * 60.0, now,
-                      row["job_id"]))
-        store.event(conn, worker, "audit_job_claimed", row["subject"] if row["kind"] == "slice" else None, row["job_id"], now)
+        conn.execute("UPDATE audit_jobs SET status='CLAIMED', attempts=attempts+1, lease_owner=?, lease_host=?, lease_harness=?, "
+                     "lease_token=?, lease_pid=?, claimed_at=?, heartbeat_expires_at=?, deadline_at=?, updated_at=? WHERE job_id=?",
+                     (worker, host_id or None, harness, token, pid, now, now + cfg.heartbeat_ttl_s,
+                      now + int(row["lease_min"]) * 60.0, now, row["job_id"]))
+        detail = f"{row['job_id']}" + (f" on {host_id}" if host_id else "")
+        store.event(conn, worker, "audit_job_claimed", row["subject"] if row["kind"] == "slice" else None, detail, now)
         audit = conn.execute("SELECT * FROM audits WHERE audit_id=?", (row["audit_id"],)).fetchone()
-    return {"claimed": True, "role": "audit", "job_id": row["job_id"], "kind": row["kind"], "title": row["title"],
-            "token": token, "lease_min": int(row["lease_min"]), "brief_path": row["brief_path"],
-            "evidence": row["evidence_dir"], "worktree": audit["worktree"], "sha": audit["sha"],
-            "audit_id": audit["audit_id"], "resource": row["resource"]}
+    try:
+        brief_text = Path(str(row["brief_path"])).read_text(encoding="utf-8")
+    except OSError:
+        brief_text = ""
+    return {"claimed": True, "role": "audit", "job_id": row["job_id"], "kind": row["kind"], "subject": row["subject"],
+            "title": row["title"], "token": token, "lease_min": int(row["lease_min"]), "brief_path": row["brief_path"],
+            "brief_text": brief_text, "evidence": row["evidence_dir"], "worktree": audit["worktree"], "sha": audit["sha"],
+            "audit_id": audit["audit_id"], "resource": row["resource"], "requires": store.loads(row["requires_json"])}
 
 
 def heartbeat(conn: sqlite3.Connection, cfg: Config, job_id: str, token: str, now: float | None = None) -> bool:
@@ -463,6 +502,7 @@ def fingerprint(task_id: str, title: str, step: str | None) -> str:
 def file_finding(cfg: Config, conn: sqlite3.Connection, *, task_id: str, severity: str, title: str, repro: str,
                  expected: str, job_id: str | None = None, audit_id: str | None = None, refs: list[str] | None = None,
                  step: str | None = None, reference: str | None = None, evidence: list[str] | None = None,
+                 evidence_records: list[dict[str, str]] | None = None,
                  now: float | None = None) -> dict[str, object]:
     """Record a defect. The same defect filed again becomes another sighting of the first finding."""
     if severity not in SEVERITIES:
@@ -481,7 +521,7 @@ def file_finding(cfg: Config, conn: sqlite3.Connection, *, task_id: str, severit
         unknown = [r for r in refs if r not in known]
     if unknown:
         raise AuditError(f"unknown reference(s) in this build: {', '.join(unknown)}")
-    records = _evidence(evidence or [])
+    records = list(evidence_records) if evidence_records is not None else _evidence(evidence or [])
     now = now or _now()
     key = fingerprint(task_id, title, step)
     with store.write(conn):
@@ -505,11 +545,12 @@ def file_finding(cfg: Config, conn: sqlite3.Connection, *, task_id: str, severit
 
 def verify(conn: sqlite3.Connection, finding_id: str, result: str, *, job_id: str | None = None,
            audit_id: str | None = None, note: str = "", evidence: list[str] | None = None,
+           evidence_records: list[dict[str, str]] | None = None,
            now: float | None = None) -> dict[str, object]:
     if result not in ("verified", "reopened"):
         raise AuditError("--result must be verified or reopened")
     actor, audit, job = _actor_and_audit(conn, job_id, audit_id, ("verify",))
-    records = _evidence(evidence or [])
+    records = list(evidence_records) if evidence_records is not None else _evidence(evidence or [])
     now = now or _now()
     with store.write(conn):
         row = conn.execute("SELECT * FROM findings WHERE finding_id=?", (finding_id,)).fetchone()
@@ -530,7 +571,7 @@ def _queue_fix(conn: sqlite3.Connection, cfg: Config, rc: sqlite3.Row, actor: st
     task_id = f"fix-{rc['rc_id'].lower()}" + (f"-r{generation}" if generation > 1 else "")
     findings = conn.execute("SELECT * FROM findings WHERE root_cause=? AND state IN ('open','reopened') ORDER BY seq",
                             (rc["rc_id"],)).fetchall()
-    owner = conn.execute("SELECT title, paths_json FROM tasks WHERE task_id=?", (rc["task_id"],)).fetchone()
+    owner = conn.execute("SELECT title, paths_json, requires_json FROM tasks WHERE task_id=?", (rc["task_id"],)).fetchone()
     ids = ", ".join(f["finding_id"] for f in findings)
     lines = "\n".join(f"- `{f['finding_id']}` ({f['severity']}) {f['title']}\n  - Reproduce: {f['repro']}\n"
                       f"  - Expected: {f['expected']}" + (f"\n  - Reference: {f['reference']}" if f["reference"] else "")
@@ -543,8 +584,10 @@ def _queue_fix(conn: sqlite3.Connection, cfg: Config, rc: sqlite3.Row, actor: st
              f"- End the commit message that adds the fix and its test with the trailer line `{cfg.audit_trailer}: {ids}`. "
              "Workboard reads it after landing; a trailer on a commit without a regression test leaves the findings open.\n")
     return tasks.insert(conn, cfg, task_id, f"Fix {rc['rc_id']}: {rc['title']}", brief,
-                                  priority=SEVERITY_PRIORITY[rc["severity"]],
-                                  paths=store.loads(owner["paths_json"]) if owner else [], actor=actor, now=now)
+                        priority=SEVERITY_PRIORITY[rc["severity"]],
+                        paths=store.loads(owner["paths_json"]) if owner else [],
+                        requires=store.loads(owner["requires_json"]) if owner else [],
+                        actor=actor, now=now)
 
 
 def triage_group(cfg: Config, conn: sqlite3.Connection, finding_ids: list[str], *, title: str | None = None,

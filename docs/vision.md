@@ -29,7 +29,7 @@ Herdr and Workboard solve different problems and fit together. Herdr knows what 
 
 ### 2. Several machines
 
-Agents that build and test saturate one machine, and each machine can be signed in to different subscriptions. [multi-machine.md](multi-machine.md) is the design: one coordinator owns the queue, landing, builds and the control room; worker hosts run agents and hand code over through `refs/workboard/*` on the git remote. Usage is grouped by account, so one subscription signed in on two hosts is counted once.
+Agents that build and test saturate one machine, and each machine can be signed in to different subscriptions. [multi-machine.md](multi-machine.md) documents Workboard's multi-machine fleet: one coordinator owns the queue, landing, builds and the control room; worker hosts run agents over `ssh://` or `http(s)://` and hand code over through `refs/workboard/*` on the git remote, with scratch-index WIP snapshots for zero-loss cross-host takeovers, capability `tags`/`requires`, and per-`account` subscription pacing.
 
 With Herdr in place, the coordinator can also use Herdr's machine list to show and attach to agents on every host from one screen.
 

@@ -80,23 +80,42 @@ def workboard_context(cfg: Config, conn: sqlite3.Connection | None, role: str, h
     return ("\n## Workboard context\n" + "\n".join(lines) + "\n") if lines else ""
 
 
+def _rules_blocks(cfg: Config, override: list[dict[str, str]] | None = None) -> list[str]:
+    if override is not None:
+        out: list[str] = []
+        for item in override:
+            name, body = str(item.get("name") or "rules"), str(item.get("body") or "").strip()
+            if body:
+                out += [f"## Project rules: `{name}`", "", body, ""]
+        return out
+    parts: list[str] = []
+    for rules in cfg.rules:
+        if rules.is_file():
+            parts += [f"## Project rules: `{rules.name}`", "", rules.read_text(encoding="utf-8").strip(), ""]
+    return parts
+
+
 def render(cfg: Config, claim: dict[str, object], harness: str, worktree: Path,
            conn: sqlite3.Connection | None = None) -> str:
     role, task_id = str(claim["role"]), str(claim["task_id"])
     lease = int(claim["lease_min"])  # type: ignore[arg-type]
     handoff = cfg.handoff(task_id)
+    inline_brief = claim.get("brief_text")
+    body = str(inline_brief).strip() if isinstance(inline_brief, str) and inline_brief.strip() else brief_body(Path(str(claim["brief_path"])))
     parts = [f"<!-- workboard role={role} task={task_id} handoff={handoff} verdict={verdict_path(cfg, task_id)} -->",
-             f"# Task `{task_id}`: {claim['title']}", "", brief_body(Path(str(claim["brief_path"])))]
+             f"# Task `{task_id}`: {claim['title']}", "", body]
     guards = "\n".join(f"  - `{g}`" for g in cfg.guards) or "  - (none configured)"
     notes = handoff / "notes.md"
     queued = (" When the machine is busy a heavy command waits for a compile slot and says so: let it wait, and do not "
               "cancel and retry it.") if cfg.compile_slots > 0 and cfg.compile_tools else ""
     if role == "author":
-        takeover = takeover_path(cfg, task_id)
-        if takeover.is_file():
+        takeover_file = takeover_path(cfg, task_id)
+        inline_takeover = str(claim.get("takeover_text") or "").strip()
+        takeover_body = inline_takeover or (takeover_file.read_text(encoding="utf-8").strip() if takeover_file.is_file() else "")
+        if takeover_body:
             parts += ["", "## Earlier attempts on this task",
                       "Work already exists in the worktree. Read these notes, keep what is sound and finish it.", "",
-                      takeover.read_text(encoding="utf-8").strip()]
+                      takeover_body]
         parts += ["", "## Working agreement", f"""- Work only in `{worktree}`, on branch `{claim['branch']}`. It was opened from `{cfg.remote_main}`.
 - You have **{lease} minutes**. Commit early; a lease that ends with no commit loses the work in progress.
 - Deliver the whole outcome the brief describes, with the smallest test that fails without it. No placeholders.
@@ -118,10 +137,9 @@ def render(cfg: Config, claim: dict[str, object], harness: str, worktree: Path,
 - Write your verdict as JSON to `{verdict_path(cfg, task_id)}`:
   `{{"passed": true, "summary": "..."}}` or `{{"passed": false, "defects": ["file:line what is wrong and why", "..."]}}`
 - Fail the branch for a real defect you can point to. Do not fail it for style you would have chosen differently."""]
-    parts.append(workboard_context(cfg, conn, role, harness, lease, task_id=task_id))
-    for rules in cfg.rules:
-        if rules.is_file():
-            parts += [f"## Project rules: `{rules.name}`", "", rules.read_text(encoding="utf-8").strip(), ""]
+    inline_ctx = claim.get("context_text")
+    parts.append(str(inline_ctx) if isinstance(inline_ctx, str) else workboard_context(cfg, conn, role, harness, lease, task_id=task_id))
+    parts.extend(_rules_blocks(cfg, claim.get("rules_texts") if isinstance(claim.get("rules_texts"), list) else None))  # type: ignore[arg-type]
     return "\n".join(parts).rstrip() + "\n"
 
 
@@ -133,8 +151,10 @@ def render_audit(cfg: Config, job: dict[str, object], harness: str,
     lease = int(job["lease_min"])  # type: ignore[arg-type]
     wb = audits.cli_prefix(cfg)
     result = audits.result_path(evidence)
+    inline_brief = job.get("brief_text")
+    brief_text = str(inline_brief).strip() if isinstance(inline_brief, str) and inline_brief.strip() else Path(str(job["brief_path"])).read_text(encoding="utf-8").strip()
     parts = [f"<!-- workboard role=audit task={job_id} handoff={evidence} verdict={result} root={cfg.root} kind={job['kind']} -->",
-             f"# Audit job `{job_id}`: {job['title']}", "", Path(str(job["brief_path"])).read_text(encoding="utf-8").strip(), "",
+             f"# Audit job `{job_id}`: {job['title']}", "", brief_text, "",
              "## Audit assignment", f"""You are auditing commit `{job['sha']}`, checked out in `{job['worktree']}`. You have **{lease} minutes**.
 - The checkout is read-only for you: do not modify, commit or stash anything in it. Any change is saved as a patch and undone.
 - {FOREGROUND}
@@ -153,12 +173,14 @@ def render_audit(cfg: Config, job: dict[str, object], harness: str,
     parts.append(f"""- Finish by writing `{result}` as `{{"complete": true, "summary": "...", "checks": {{"<item>": "pass|fail|not-run"}}}}`.
   If you could not finish, write `"complete": false` with the reason; the job goes to another agent with your evidence.""")
     try:
-        d_lines = directives.prompt_lines(conn, harness=harness, role="audit", task_id=job_id)
+        d_lines = list(job["directive_lines"]) if isinstance(job.get("directive_lines"), list) else directives.prompt_lines(conn, harness=harness, role="audit", task_id=job_id)  # type: ignore[arg-type]
         if d_lines:
-            parts += ["", "## Workboard context", *d_lines]
+            parts += ["", "## Workboard context", *[str(x) for x in d_lines]]
     except Exception:
         pass
-    for rules in cfg.rules:
-        if rules.is_file():
-            parts += ["", f"## Project rules: `{rules.name}`", "", rules.read_text(encoding="utf-8").strip()]
+    for block in _rules_blocks(cfg, job.get("rules_texts") if isinstance(job.get("rules_texts"), list) else None):  # type: ignore[arg-type]
+        if block:
+            parts.append(block)
+        else:
+            parts.append("")
     return "\n".join(parts).rstrip() + "\n"

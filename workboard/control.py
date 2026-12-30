@@ -74,8 +74,20 @@ def run(cfg: Config, conn: sqlite3.Connection, name: str, args: dict[str, object
     """Execute one dashboard operation. Only the operations named here exist."""
     try:
         if name == "workers":
+            host_arg = str(args.get("host") or "").strip()
+            if host_arg:
+                from . import coordinator
+                targets = coordinator.set_host_target_slots(
+                    conn, host_arg, str(args.get("harness") or ""), int(args.get("slots", -1)),  # type: ignore[arg-type]
+                )
+                return {"ok": True, "output": f"{host_arg}:{args.get('harness')} target set to {targets[str(args.get('harness'))]} slot(s)"}
             result = set_slots(cfg, conn, str(args.get("harness") or ""), int(args.get("slots", -1)))  # type: ignore[arg-type]
             return {"ok": True, "output": f"{result['harness']} set to {result['slots']} slot(s); started {result['started']}, draining {result['draining']}"}
+        if name in ("host_drain", "host_resume"):
+            from . import coordinator
+            hid = str(args.get("host") or "")
+            coordinator.set_host_draining(conn, hid, name == "host_drain", actor="human")
+            return {"ok": True, "output": f"host {hid} {'draining' if name == 'host_drain' else 'resumed'}"}
         if name == "requeue":
             return {"ok": True, "output": f"{args['task']} -> {queue.requeue(conn, str(args['task']))}"}
         if name == "cancel":

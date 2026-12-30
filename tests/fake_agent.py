@@ -37,8 +37,13 @@ if role == "audit":
         Path("stray.txt").write_text("left behind\n")
     owner = re.search(r"FAKE:audit-finding=(\S+)", text)
     if owner and kind in ("slice", "checklist"):
+        ev_args: list[str] = []
+        if "FAKE:audit-evidence" in text:
+            ev_path = handoff / "proof.txt"
+            ev_path.write_text("captured proof from remote auditor\n", encoding="utf-8")
+            ev_args = ["--evidence", str(ev_path)]
         board("file", "--job", task, "--task", owner.group(1), "--severity", "P1", "--title", "Export drops the header row",
-              "--repro", "Export any report", "--expected", "The first row names the columns")
+              "--repro", "Export any report", "--expected", "The first row names the columns", *ev_args)
     if kind == "verify":
         reopen = (Path(extra["root"]) / "FAKE-verify-reopen").exists()
         for finding in sorted(set(re.findall(r"`(F-\d{4})`", text))):
@@ -56,6 +61,10 @@ if role == "audit":
     sys.exit(0)
 
 if role == "author":
+    slow = re.search(r"FAKE:sleep=([0-9.]+)", text)
+    if slow:
+        import time
+        time.sleep(float(slow.group(1)))
     if "FAKE:quota" in text:
         print("error: usage limit reached")
         sys.exit(1)
@@ -73,7 +82,14 @@ if role == "author":
         sys.exit(0)
     git("add", "--", str(target))
     git("commit", "-m", f"{task}: attempt {runs}" + (f"\n\n{trailer.group(1)}" if trailer else ""))
+    if "FAKE:notes" in text:
+        (handoff / "notes.md").write_text(f"Implemented {task}.\n\n## Commands run\n- test -f {target}: passed\n", encoding="utf-8")
 else:
+    if "FAKE:require-notes" in text:
+        notes_file = handoff / "notes.md"
+        if not notes_file.is_file() or "## Commands run" not in notes_file.read_text(encoding="utf-8"):
+            verdict.write_text(json.dumps({"passed": False, "defects": ["notes.md missing ## Commands run"]}))
+            sys.exit(0)
     seen = handoff / "review-runs"
     runs = int(seen.read_text()) + 1 if seen.exists() else 1
     seen.write_text(str(runs))

@@ -71,6 +71,33 @@ alert_free_pct = 30           # ...with at least this share of memory available
 host = "127.0.0.1"
 port = 8787
 
+# Optional multi-machine mode: one coordinator owns the database, build train and dashboard; worker hosts
+# claim leases over SSH (zero open ports) or HTTP(S) (per-host bearer tokens) and exchange code via
+# `refs/workboard/*` on the git remote. Leave commented out for single-machine projects.
+#
+# On the coordinator (master):
+# [coordinator]
+# host = "builder-1"
+# tags = ["linux", "x86_64"]
+# bind = "127.0.0.1:8790"       # optional HTTP API; omit to use ssh:// only
+# tls_terminated = false        # true only behind an HTTPS reverse proxy when binding a non-private address
+#
+# On a worker host:
+# [coordinator]
+# url = "ssh://builder-1/srv/project"       # primary (e.g. fast LAN)
+# fallback_urls = []                        # optional off-LAN fallbacks, e.g. ["ssh://builder-1.tailnet/srv/project"]
+# token_file = "~/.config/workboard/token"  # required for http(s):// (`workboard host add <host>`); unused for ssh://
+# host = "macbook-pro"
+# tags = ["macos", "arm64", "xcode"]
+# handoff_remote = ""                       # empty: use [project] remote
+
+# Optional bridge to an operational `workboard team` board: coding claims and landings update `active_work`
+# (`working` -> `staged` -> `landed`), and tasks with `team_item` post completion notes on that item.
+#
+# [team_board]
+# socket = "/run/team/board.sock"           # or "ssh://builder-1/run/team/board.sock"
+# who = "workboard"
+
 # One block per agent CLI. `command` receives the prompt on stdin (prompt = "stdin"), as a final
 # argument ("arg"), or as a file named by the placeholder {{prompt_file}} ("file").
 # The agent runs unattended inside the task worktree, so it needs a non-interactive mode with
@@ -81,6 +108,7 @@ port = 8787
 # prompt = "stdin"
 # slots = 2
 # usage = "claude-code"
+# account = "team-claude"       # shared label across machines signed in to the same subscription
 # quota_patterns = ["usage limit", "rate_limit", "hit your limit"]
 #
 # [harness.codex]
@@ -88,6 +116,7 @@ port = 8787
 # prompt = "stdin"
 # slots = 2
 # usage = "codex"
+# account = "team-codex"
 # quota_patterns = ["usage limit", "insufficient_quota", "429 Too Many"]
 '''
 
@@ -97,6 +126,7 @@ title: Say what a user can do once this lands
 priority: 100
 paths: [src/example]
 depends_on: []
+requires: []
 ---
 ## Outcome
 

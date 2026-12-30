@@ -10,12 +10,18 @@ import shlex
 from pathlib import Path
 import sys
 
-from . import __version__, activity, audits, builds, compile_queue, config, control, dashboard, directives, interventions, mbr, movecheck, queue, store, tasks, team, template, train, usage, worker
+from . import __version__, activity, audits, builds, compile_queue, config, control, coordinator, dashboard, directives, interventions, mbr, movecheck, queue, store, tasks, team, team_mcp, template, train, usage, worker
 
 
 def _open(args: argparse.Namespace):
     cfg = config.load(Path(args.root) if getattr(args, "root", None) else None)
     return cfg, store.connect(cfg)
+
+
+def _remote_client(cfg: config.Config, args: argparse.Namespace) -> coordinator.RemoteClient | None:
+    explicit = getattr(args, "remote", None)
+    url = (str(explicit).strip() if explicit else "") or cfg.coordinator_url
+    return coordinator.RemoteClient(cfg, url=url) if url else None
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -44,14 +50,20 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    cfg, _ = _open(args)
-    snap = dashboard.snapshot(cfg)
+    cfg, conn = _open(args)
+    conn.close()
+    remote = _remote_client(cfg, args)
+    snap = remote.call("status.snapshot") if remote else dashboard.snapshot(cfg)
     if args.json:
         print(json.dumps(snap, indent=2, default=str))
         return 0
     counts = snap["counts"]
     print(f"{snap['project']}  {snap['generated_at']}  load {snap['load']}/{snap['cores']}  {snap['free_gib']} GiB free")
     print("  " + "  ".join(f"{k}={v}" for k, v in sorted(counts.items())) if counts else "  no tasks")  # type: ignore[union-attr]
+    for h in snap.get("hosts") or []:  # type: ignore[union-attr]
+        tags = ",".join(h.get("tags") or []) or "-"
+        slots = ",".join(f"{k}={v}" for k, v in sorted((h.get("live_slots") or {}).items())) or "idle"
+        print(f"  host: {h['host_id']} [{h['state']}] tags={tags} workers={slots} load={h['load']}/{h.get('cores') or '?'} free={h['free_gib']}GiB")
     queue_view = snap.get("compile") or {}
     if queue_view.get("enabled"):  # type: ignore[union-attr]
         mem = queue_view.get("memory") or {}  # type: ignore[union-attr]
@@ -86,76 +98,141 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_board(args: argparse.Namespace) -> int:
-    cfg, _ = _open(args)
-    for task in dashboard.snapshot(cfg)["tasks"]:  # type: ignore[union-attr]
-        who = task["lease_harness"] or task["author_harness"] or ""
-        print(f"{task['status']:16s} {task['task_id']:32s} p{task['priority']:<5d} a{task['attempts']} {who:10s} {task['reason'] or ''}")
+    cfg, conn = _open(args)
+    conn.close()
+    remote = _remote_client(cfg, args)
+    snap = remote.call("status.snapshot") if remote else dashboard.snapshot(cfg)
+    for task in snap["tasks"]:  # type: ignore[union-attr]
+        who = (task["lease_harness"] or task["author_harness"] or "") + (f"@{task['lease_host']}" if task.get("lease_host") else "")
+        req = f" [{','.join(task['requires'])}]" if task.get("requires") else ""
+        print(f"{task['status']:16s} {task['task_id']:32s} p{task['priority']:<5d} a{task['attempts']} {who:16s} {(task['reason'] or '') + req}".rstrip())
     return 0
 
 
 def cmd_show(args: argparse.Namespace) -> int:
     cfg, conn = _open(args)
-    row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (args.task,)).fetchone()
-    if row is None:
-        print(f"unknown task {args.task}")
-        return 1
-    for key in ("task_id", "title", "status", "branch", "priority", "attempts", "author_harness", "reason",
-                "candidate_sha", "landed_sha", "brief_path"):
-        print(f"{key:15s} {row[key]}")
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        res = remote.call("task.show", {"task": args.task})
+        row, evs = res["task"], res["events"]  # type: ignore[assignment]
+    else:
+        row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (args.task,)).fetchone()
+        if row is None:
+            conn.close()
+            print(f"unknown task {args.task}")
+            return 1
+        evs = list(conn.execute("SELECT at, actor, kind, detail FROM events WHERE task_id=? ORDER BY id", (args.task,)))
+        conn.close()
+    for key in ("task_id", "title", "status", "branch", "priority", "attempts", "author_harness", "lease_host",
+                "requires_json", "team_item", "reason", "candidate_sha", "wip_sha", "landed_sha", "brief_path"):
+        if key in row.keys():  # type: ignore[union-attr]
+            print(f"{key:15s} {row[key]}")  # type: ignore[index]
     print(f"{'worktree':15s} {cfg.worktree(args.task)}\n{'handoff':15s} {cfg.handoff(args.task)}")
-    for ev in conn.execute("SELECT at, actor, kind, detail FROM events WHERE task_id=? ORDER BY id", (args.task,)):
-        print(f"  {datetime.fromtimestamp(ev['at']).strftime('%m-%d %H:%M')} {ev['kind']:18s} {ev['actor']} {ev['detail']}")
+    for ev in evs:  # type: ignore[union-attr]
+        print(f"  {datetime.fromtimestamp(float(ev['at'])).strftime('%m-%d %H:%M')} {ev['kind']:18s} {ev['actor']} {ev['detail']}")  # type: ignore[index]
     return 0
 
 
 def cmd_add(args: argparse.Namespace) -> int:
     cfg, conn = _open(args)
     brief = Path(args.brief).read_text(encoding="utf-8") if args.brief else sys.stdin.read()
-    tasks.add(conn, cfg, args.id, args.title, brief, priority=args.priority, paths=args.path, depends_on=args.depends_on)
+    requires = [part.strip() for item in (args.requires or []) for part in item.split(",") if part.strip()]
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        remote.call("task.add", {
+            "id": args.id, "title": args.title, "brief": brief, "priority": args.priority,
+            "paths": args.path, "depends_on": args.depends_on, "requires": requires, "team_item": args.team_item,
+        })
+        print(f"added {args.id}")
+        return 0
+    tasks.add(conn, cfg, args.id, args.title, brief, priority=args.priority, paths=args.path,
+              depends_on=args.depends_on, requires=requires, team_item=args.team_item)
     queue.refresh(conn, cfg)
+    conn.close()
     print(f"added {args.id}")
     return 0
 
 
 def cmd_requeue(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        res = remote.call("task.requeue", {"task": args.task})
+        print(f"{args.task} -> {res['status']}")
+        return 0
     print(f"{args.task} -> {queue.requeue(conn, args.task)}")
+    conn.close()
     return 0
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        remote.call("task.cancel", {"task": args.task})
+        print(f"{args.task} cancelled")
+        return 0
     queue.cancel(conn, args.task)
+    coordinator.team_announce(cfg, conn, args.task, "done", "cancelled")
+    conn.close()
     print(f"{args.task} cancelled")
     return 0
 
 
 def cmd_priority(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        remote.call("task.priority", {"task": args.task, "priority": args.priority})
+        print(f"{args.task} priority {args.priority}")
+        return 0
     queue.set_priority(conn, args.task, args.priority)
+    conn.close()
     print(f"{args.task} priority {args.priority}")
     return 0
 
 
 def cmd_up(args: argparse.Namespace) -> int:
     cfg, conn = _open(args)
+    if args.host:
+        if not args.harness or args.slots is None:
+            raise ValueError("pass --harness and --slots when setting target slots on a remote --host")
+        targets = coordinator.set_host_target_slots(conn, args.host, args.harness, args.slots, actor="cli")
+        conn.close()
+        print(f"{args.host}:{args.harness}: target {targets[args.harness]} slot(s)")
+        return 0
     for name in ([args.harness] if args.harness else list(cfg.harnesses)):
         slots = args.slots if args.slots is not None else cfg.harnesses[name].slots
         result = control.set_slots(cfg, conn, name, slots)
         print(f"{name}: {slots} slot(s), started {result['started']}, draining {result['draining']}")
+    conn.close()
     return 0
 
 
 def cmd_down(args: argparse.Namespace) -> int:
     cfg, conn = _open(args)
+    if args.host:
+        if not args.harness:
+            raise ValueError("pass --harness when draining workers on a remote --host (or use `workboard host drain <host>`)")
+        coordinator.set_host_target_slots(conn, args.host, args.harness, 0, actor="cli")
+        conn.close()
+        print(f"{args.host}:{args.harness}: target 0 slot(s); workers stop after their current task")
+        return 0
     if args.now:
         pids = control.stop_now(cfg, conn, args.harness)
         control.wait_stopped(conn, pids)
+        conn.close()
         print(f"stopped {len(pids)} worker(s); their tasks are queued as takeovers")
         return 0
     for name in ([args.harness] if args.harness else list(cfg.harnesses)):
         control.set_slots(cfg, conn, name, 0)
         print(f"{name}: draining; workers stop after their current task")
+    conn.close()
     return 0
 
 
@@ -166,9 +243,16 @@ def in_flight(conn) -> dict[str, int]:
 
 
 def cmd_drain(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        remote.call("fleet.drain")
+        print("draining: workers take no new authoring or audit jobs; reviews and landing continue.")
+        return 0
     queue.set_draining(conn, True, "cli")
     flying = in_flight(conn)
+    conn.close()
     print("draining: workers take no new authoring or audit jobs; reviews and landing continue.")
     print("in flight: " + ("  ".join(f"{k}={v}" for k, v in sorted(flying.items())) or "nothing"))
     print("Watch `workboard status`; undo with `workboard resume`.")
@@ -176,15 +260,28 @@ def cmd_drain(args: argparse.Namespace) -> int:
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        remote.call("fleet.resume")
+        print("resumed: workers claim new work again")
+        return 0
     queue.set_draining(conn, False, "cli")
+    conn.close()
     print("resumed: workers claim new work again")
     return 0
 
 
 def cmd_finish_only(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
-    queue.set_finish_only(conn, args.state == "on", "cli")
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        remote.call("fleet.finish_only", {"on": args.state == "on"})
+    else:
+        queue.set_finish_only(conn, args.state == "on", "cli")
+        conn.close()
     if args.state == "on":
         print("finish-only: workers take reviews, takeovers and landing, and start no task or audit job that never began.")
         print("Undo with `workboard finish-only off`.")
@@ -194,10 +291,17 @@ def cmd_finish_only(args: argparse.Namespace) -> int:
 
 
 def cmd_landing_hold(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
-    queue.set_landing_hold(conn, args.state == "on", "cli")
-    if args.state == "on":
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        remote.call("fleet.landing_hold", {"on": args.state == "on"})
+        waiting = 0
+    else:
+        queue.set_landing_hold(conn, args.state == "on", "cli")
         waiting = in_flight(conn).get("LANDING", 0)
+        conn.close()
+    if args.state == "on":
         print(f"landing held: nothing lands on main and the landing step touches neither the queue nor git; {waiting} task(s) wait in LANDING.")
         print("Undo with `workboard landing-hold off`.")
     else:
@@ -221,12 +325,21 @@ def cmd_move_archive(args: argparse.Namespace) -> int:
 
 def cmd_directive(args: argparse.Namespace) -> int:
     cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
     if args.directive_cmd == "set":
-        res = directives.set_directive(
-            conn, mode=args.mode, message=args.message, harness=args.harness, role=args.role,
-            task_id=args.task, ttl_min=args.ttl_min, kill_builds=args.kill_builds,
-            valid_harnesses=set(cfg.harnesses), actor="cli",
-        )
+        if remote:
+            conn.close()
+            res = remote.call("directive.set", {
+                "mode": args.mode, "message": args.message, "harness": args.harness,
+                "role": args.role, "task": args.task, "ttl_min": args.ttl_min, "kill_builds": args.kill_builds,
+            })
+        else:
+            res = directives.set_directive(
+                conn, mode=args.mode, message=args.message, harness=args.harness, role=args.role,
+                task_id=args.task, ttl_min=args.ttl_min, kill_builds=args.kill_builds,
+                valid_harnesses=set(cfg.harnesses) or None, actor="cli",
+            )
+            conn.close()
         if args.json:
             print(json.dumps(res, indent=2))
             return 0
@@ -236,21 +349,32 @@ def cmd_directive(args: argparse.Namespace) -> int:
         print(f"{row['directive_id']} [{row['mode']}] ({row['scope']}): {row['message']}{extra}")
         return 0
     if args.directive_cmd == "clear":
-        ids = directives.clear(conn, directive_id=args.directive_id, clear_all=args.all, actor="cli")
-        print(f"cleared {', '.join(ids)}" if ids else "nothing active matched")
+        if remote:
+            conn.close()
+            ids = remote.call("directive.clear", {"directive_id": args.directive_id, "all": args.all})["cleared"]  # type: ignore[assignment]
+        else:
+            ids = directives.clear(conn, directive_id=args.directive_id, clear_all=args.all, actor="cli")
+            conn.close()
+        print(f"cleared {', '.join(ids)}" if ids else "nothing active matched")  # type: ignore[arg-type]
         return 0
-    rows = directives.list_all(conn, include_inactive=args.all)
-    live = directives.live_builds(conn)
+    if remote:
+        conn.close()
+        payload = remote.call("directive.list", {"all": args.all})
+        rows, live = payload["directives"], payload["active_builds"]  # type: ignore[assignment]
+    else:
+        rows = directives.list_all(conn, include_inactive=args.all)
+        live = directives.live_builds(conn)
+        conn.close()
     if args.json:
         print(json.dumps({"directives": rows, "active_builds": live}, indent=2))
         return 0
     if not rows:
         print("no active directives")
-    for row in rows:
+    for row in rows:  # type: ignore[union-attr]
         state = "" if row.get("effective_active", True) else " (inactive)"
         ttl = f", {row['remaining_s']}s left" if row.get("remaining_s") is not None else ""
         print(f"{row['directive_id']}{state} [{row['mode']}] ({row['scope']}{ttl}): {row['message']}")
-    for b in live:
+    for b in live:  # type: ignore[union-attr]
         print(f"  compile pid={b['pid']} slot={b['slot']} task={b['task_id'] or '-'} {b['age_s']}s: {b['cmd']}")
     return 0
 
@@ -326,15 +450,64 @@ def cmd_interventions(args: argparse.Namespace) -> int:
 
 
 def cmd_events(args: argparse.Namespace) -> int:
-    _, conn = _open(args)
-    for ev in reversed(conn.execute("SELECT at, actor, kind, task_id, detail FROM events ORDER BY id DESC LIMIT ?", (args.limit,)).fetchall()):
-        print(f"{datetime.fromtimestamp(ev['at']).strftime('%m-%d %H:%M:%S')} {ev['kind']:18s} {ev['task_id'] or '-':28s} {ev['actor']} {ev['detail']}")
+    cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
+    if remote:
+        conn.close()
+        rows = remote.call("events.list", {"limit": args.limit})["events"]  # type: ignore[assignment]
+    else:
+        rows = list(reversed(conn.execute("SELECT at, actor, kind, task_id, detail FROM events ORDER BY id DESC LIMIT ?",
+                                          (args.limit,)).fetchall()))
+        conn.close()
+    for ev in rows:  # type: ignore[union-attr]
+        print(f"{datetime.fromtimestamp(float(ev['at'])).strftime('%m-%d %H:%M:%S')} {ev['kind']:18s} {ev['task_id'] or '-':28s} {ev['actor']} {ev['detail']}")  # type: ignore[index]
     return 0
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
     cfg, conn = _open(args)
+    remote = _remote_client(cfg, args)
     act = args.audit_cmd
+    if remote and act in ("findings", "file", "verify", "triage"):
+        conn.close()
+        if act == "findings":
+            rows = remote.call("audit.findings", {"untriaged": args.untriaged, "state": args.state})["findings"]  # type: ignore[assignment]
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            for row in rows:  # type: ignore[union-attr]
+                print(f"{row['finding_id']} {row['severity']} {row['state']:17s} {row['task_id']:24s} {row['root_cause'] or '':8s} {row['title']}")
+            return 0
+        if act == "file":
+            ev_files = coordinator.prepare_evidence_upload(args.evidence)
+            result = remote.call("audit.file", {
+                "task": args.task, "severity": args.severity, "title": args.title, "repro": args.repro,
+                "expected": args.expected, "job": args.job, "audit": args.audit, "refs": args.ref,
+                "step": args.step, "reference": args.reference, "evidence_files": ev_files,
+            })
+            print(f"{result['finding_id']} {'filed' if result['created'] else 'already filed; sighting added'}")
+            return 0
+        if act == "verify":
+            ev_files = coordinator.prepare_evidence_upload(args.evidence)
+            result = remote.call("audit.verify", {
+                "finding": args.finding, "result": args.result, "job": args.job, "audit": args.audit,
+                "note": args.note, "evidence_files": ev_files,
+            })
+            print(f"{result['finding_id']} {result['state']}")
+            return 0
+        if args.group:
+            result = remote.call("audit.triage", {
+                "group": args.group, "title": args.title, "severity": args.severity, "task": args.task,
+                "root_cause": args.root_cause, "job": args.job, "audit": args.audit,
+            })
+            print(f"{result['root_cause']} -> {result['fix_task']}" + (" (queued)" if result["queued"] else " (already in flight)"))
+            return 0
+        target, state = (args.duplicate, "duplicate") if args.duplicate else (args.propose_wont_fix, "wont-fix-proposed")
+        if not target:
+            raise audits.AuditError("triage needs --group, --duplicate or --propose-wont-fix")
+        result = remote.call("audit.triage", {"finding": target, "state": state, "note": args.note, "job": args.job, "audit": args.audit})
+        print(f"{result['finding_id']} {result['state']}")
+        return 0
     if act == "open":
         result = audits.open_audit(cfg, conn, sha=args.sha, build_id=args.build, quick=args.quick)
         if not result["opened"]:
@@ -431,15 +604,121 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
-    cfg, _ = _open(args)
-    server = dashboard.serve(cfg, args.host, args.port)
+    cfg, conn = _open(args)
+    conn.close()
+    remote = _remote_client(cfg, args)
+    server = dashboard.serve(cfg, args.host, args.port, remote_client=remote)
     host, port = server.server_address[:2]
-    print(f"Workboard dashboard for {cfg.name}: http://{host}:{port}")
+    suffix = f" (remote {remote.url})" if remote else ""
+    print(f"Workboard dashboard for {cfg.name}{suffix}: http://{host}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    cfg, conn = _open(args)
+    conn.close()
+    server = coordinator.serve_http(cfg, args.bind, tls_terminated=True if args.tls_terminated else None)
+    host, port = server.server_address[:2]
+    print(f"Workboard coordinator for {cfg.name}: http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def cmd_flush(args: argparse.Namespace) -> int:
+    cfg, conn = _open(args)
+    try:
+        if not cfg.is_remote_worker:
+            print("nothing to flush (this checkout is not configured with a remote [coordinator] url)")
+            return 0
+        res = coordinator.RemoteBackend(cfg, conn).flush_pending()
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"flushed {res['sent']} pending report(s); {res['remaining']} still waiting for connectivity")
+        return 0 if res["remaining"] == 0 else 1
+    finally:
+        conn.close()
+def cmd_coordinator_rpc(args: argparse.Namespace) -> int:
+    cfg = config.load(Path(args.root) if getattr(args, "root", None) else None)
+    return coordinator.serve_stdio_rpc(cfg)
+
+
+def cmd_host(args: argparse.Namespace) -> int:
+    cfg, conn = _open(args)
+    try:
+        act = args.host_cmd
+        if act == "add":
+            tags = [p.strip() for item in (args.tags or []) for p in item.split(",") if p.strip()] if args.tags is not None else None
+            info = coordinator.add_host(conn, args.host_id, tags=tags, can_land=args.can_land, actor="cli")
+            if args.json:
+                print(json.dumps(info, indent=2))
+            else:
+                print(f"registered host {info['host_id']} (tags: {', '.join(info['tags']) or 'auto'}, can_land: {info['can_land']})")  # type: ignore[arg-type]
+                print(f"token (shown once; save with mode 0600 in token_file on {info['host_id']}):\n{info['token']}")
+            return 0
+        if act == "list":
+            rows = coordinator.list_hosts(conn, cfg)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            if not rows:
+                print("no worker hosts registered")
+                return 0
+            for h in rows:
+                tags = ",".join(h["tags"]) or "-"  # type: ignore[arg-type]
+                slots = ",".join(f"{k}={v}" for k, v in sorted(h["live_slots"].items())) or "idle"  # type: ignore[union-attr]
+                age = f"{h['age_s']}s ago" if h["age_s"] is not None else "never"
+                land = " can-land" if h["can_land"] else ""
+                print(f"{h['host_id']:20s} {h['state']:10s} tags={tags:22s} workers={slots:16s} seen={age}{land}")
+            return 0
+        if act == "tags":
+            clean = coordinator.set_host_tags(conn, args.host_id, [args.tags], pinned=not args.unpin, actor="cli")
+            print(f"{args.host_id} tags: {', '.join(clean) or '(none)'}")
+            return 0
+        if act in ("drain", "resume"):
+            coordinator.set_host_draining(conn, args.host_id, act == "drain", actor="cli")
+            print(f"{args.host_id}: {'draining' if act == 'drain' else 'resumed'}")
+            return 0
+        if act in ("allow-land", "deny-land"):
+            coordinator.set_host_can_land(conn, args.host_id, act == "allow-land", actor="cli")
+            print(f"{args.host_id}: can_land={act == 'allow-land'}")
+            return 0
+        if act == "rotate-token":
+            tok = coordinator.rotate_token(conn, args.host_id, actor="cli")
+            print(f"rotated token for {args.host_id} (shown once):\n{tok}")
+            return 0
+        coordinator.revoke_host(conn, cfg, args.host_id, actor="cli")
+        print(f"revoked {args.host_id}; any leases it held were returned to the queue")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_pull_team(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+    cfg, conn = _open(args)
+    try:
+        if args.socket:
+            cfg = replace(cfg, team_board_socket=args.socket)
+        req = [p.strip() for item in (args.requires or []) for p in item.split(",") if p.strip()]
+        res = coordinator.pull_team_items(cfg, conn, item_id=args.item, requires=req or None, actor="cli")
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        if res["queued"]:
+            print("queued from team board: " + ", ".join(res["queued"]))  # type: ignore[arg-type]
+        else:
+            print("no new actionable items on team board")
+        return 0
+    finally:
+        conn.close()
 
 
 def _activity_config(args: argparse.Namespace) -> config.Config:
@@ -455,16 +734,35 @@ def _activity_database(args: argparse.Namespace) -> Path:
 
 def cmd_run(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve() if args.root else Path.cwd()
+    cfg_opt: config.Config | None = None
     if not os.environ.get("WORKBOARD_ACTIVITY_STATE"):
-        root = _activity_config(args).root
+        cfg_opt = _activity_config(args)
+        root = cfg_opt.root
     cwd = Path(args.cwd).resolve() if args.cwd else root if args.root else Path.cwd()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if cfg_opt is not None and cfg_opt.is_remote_worker:
+        return activity.run_remote(coordinator.RemoteClient(cfg_opt), command, cwd=cwd, root=root,
+                                   session=args.session, harness=args.harness, task=args.task, private=args.private)
     with closing(store.connect_database(_activity_database(args))) as conn:
         return activity.run(conn, command, cwd=cwd, root=root, session=args.session, harness=args.harness,
                             task=args.task, private=args.private)
 
 
 def cmd_jobs(args: argparse.Namespace) -> int:
+    if not os.environ.get("WORKBOARD_ACTIVITY_STATE"):
+        cfg_opt = _activity_config(args)
+        if cfg_opt.is_remote_worker:
+            rows = coordinator.RemoteClient(cfg_opt).call(
+                "activity.jobs", {"session": args.session, "active": args.active}
+            )["jobs"]  # type: ignore[assignment]
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                for row in rows:  # type: ignore[union-attr]
+                    command = shlex.join(row["argv"]) if row["argv"] else "[private command]"
+                    status = f"exit {row['exit_code']}" if row["state"] == "exited" else row["state"]
+                    print(f"{row['id']}  {row['host']}/{row['session']}  {status}  {command}")
+            return 0
     with closing(store.connect_database(_activity_database(args))) as conn:
         rows = activity.jobs(conn, session=args.session, active=args.active)
     if args.json:
@@ -478,6 +776,23 @@ def cmd_jobs(args: argparse.Namespace) -> int:
 
 
 def cmd_message(args: argparse.Namespace) -> int:
+    if not os.environ.get("WORKBOARD_ACTIVITY_STATE"):
+        cfg_opt = _activity_config(args)
+        if cfg_opt.is_remote_worker:
+            client = coordinator.RemoteClient(cfg_opt)
+            if args.message_cmd == "send":
+                print(client.call("activity.message_send", {"session": args.session, "body": args.body})["id"])
+            elif args.message_cmd == "ack":
+                client.call("activity.message_ack", {"session": args.session, "id": args.id})
+            else:
+                rows = client.call("activity.message_inbox", {"session": args.session, "all": args.all})["messages"]  # type: ignore[assignment]
+                if args.json:
+                    print(json.dumps(rows, indent=2))
+                else:
+                    for row in rows:  # type: ignore[union-attr]
+                        state = "acknowledged" if row["acknowledged_at"] is not None else "pending"
+                        print(f"{row['id']}  {state}  {row['body']}")
+            return 0
     with closing(store.connect_database(_activity_database(args))) as conn:
         if args.message_cmd == "send":
             print(activity.send(conn, args.session, args.body))
@@ -502,8 +817,63 @@ def team_fields(pairs: list[str]) -> dict[str, object]:
         if not equals:
             raise ValueError(f"write {pair!r} as name=value")
         whole = key in ("item", "update", "feedback", "post", "rule", "question", "choice", "read_up_to", "after", "before")
-        fields[key] = int(value) if whole and value.isdigit() else value == "yes" if key == "urgent" else value
+        if whole and value.isdigit():
+            fields[key] = int(value)
+        elif key == "hours":
+            try:
+                fields[key] = float(value)
+            except ValueError:
+                fields[key] = value
+        elif key == "urgent":
+            fields[key] = value == "yes"
+        else:
+            fields[key] = value
     return fields
+
+
+def _format_pulse(view: dict[str, object]) -> str:
+    state = "PAUSED" if view.get("paused") else "Working"
+    lines = [f"Team board: {state}"]
+    for warn in view.get("quiet_connectors") or []:  # type: ignore[union-attr]
+        lines.append(f"  WARNING: {warn}")
+    work = view.get("active_work") or []
+    lines.append(f"\nActive & upcoming work ({len(work)}):")  # type: ignore[arg-type]
+    for w in work:  # type: ignore[union-attr]
+        extra = ", ".join(p for p in (
+            w.get("host") or "",
+            f"branch {w['branch']}" if w.get("branch") else "",
+            f"paths {w['paths']}" if w.get("paths") else "",
+            f"item #{w['item']}" if w.get("item") else "",
+            f"eta {w['eta']}" if w.get("eta") else "",
+        ) if p)
+        lines.append(f"  [{w['status']}] {w['key']} ({w['who']}{', ' + extra if extra else ''}): {w['summary']}")
+    items = view.get("items") or []
+    lines.append(f"\nOpen items ({len(items)}):")  # type: ignore[arg-type]
+    for item in items:  # type: ignore[union-attr]
+        who = item.get("owner") or (f"offered to {item['offered_to']}" if item.get("offered_to") else "unassigned")
+        step = f" [{item['step']}]" if item.get("step") else ""
+        nxt = f" — next: {item['next']}" if item.get("next") else ""
+        lines.append(f"  #{item['id']} ({item['kind']}, {who}){step}: {item['title']}{nxt}")
+    questions = view.get("open_questions") or []
+    if questions:
+        lines.append(f"\nOpen questions waiting on you ({len(questions)}):")  # type: ignore[arg-type]
+        for q in questions:  # type: ignore[union-attr]
+            opts = " | ".join(f"{idx}. {opt}" for idx, opt in enumerate(q["options"], 1))
+            lines.append(f"  Q{q['id']} (item #{q['item']}, {q['member']}): {q['text']}  [{opts}]")
+    pending_fb = [f for f in (view.get("recent_feedback") or []) if not f.get("response")]  # type: ignore[union-attr]
+    if pending_fb:
+        lines.append(f"\nUnanswered messages to the team ({len(pending_fb)}):")
+        for f in pending_fb:
+            to = f" -> {f['asked']}" if f.get("asked") else ""
+            lines.append(f"  F{f['id']}{to}: {f['text']}")
+    gaps = [d for d in (view.get("duties") or []) if d.get("status") != "looked after"]  # type: ignore[union-attr]
+    lines.append(f"\nDuties: {len(view.get('duties') or [])} total, {len(gaps)} needing attention")  # type: ignore[arg-type]
+    for d in gaps[:8]:
+        lines.append(f"  D{d['id']} {d['title']} ({d['owner']}/{d['standin']}): {d['status']}")
+    return "\n".join(lines)
+
+
+TEAM_ALIASES = {"say": "heard", "answer": "answered"}
 
 
 def cmd_team(args: argparse.Namespace) -> int:
@@ -518,7 +888,24 @@ def cmd_team(args: argparse.Namespace) -> int:
         if len(args.args) != 2 or args.args[0] != "mbr":
             raise ValueError("write it as: workboard team connect mbr <settings.toml> [--once] [--dry-run]")
         return mbr.connect(Path(args.args[1]), once=args.once, dry_run=args.dry_run)
-    reply = team.request(args.verb.replace("-", "_"), team_fields(args.args), args.socket)
+    if args.verb == "raw":
+        line = sys.stdin.buffer.readline(team.MAX_REQUEST + 2)
+        if not line:
+            raise ValueError("expected one JSON request line on stdin")
+        try:
+            answer = team.raw_exchange(line, args.socket)
+        except team.Refused as exc:
+            answer = json.dumps({"refused": str(exc)}).encode("utf-8") + b"\n"
+        sys.stdout.buffer.write(answer if answer.endswith(b"\n") else answer + b"\n")
+        sys.stdout.buffer.flush()
+        return 0
+    if args.verb == "mcp":
+        return team_mcp.serve_stdio(args.socket)
+    verb = TEAM_ALIASES.get(args.verb, args.verb.replace("-", "_"))
+    reply = team.request(verb, team_fields(args.args), args.socket)
+    if verb == "pulse" and not args.json:
+        print(_format_pulse(reply))
+        return 0
     print(json.dumps(reply, indent=2, ensure_ascii=False))
     return 0
 
@@ -527,6 +914,7 @@ def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="workboard", description="A work queue and control room for parallel coding agents.")
     top.add_argument("--version", action="version", version=__version__)
     top.add_argument("--root", help="project directory holding workboard.toml (default: search upward from here)")
+    top.add_argument("--remote", help="coordinator URL (ssh://host/path or http(s)://host:port) overriding workboard.toml")
     sub = top.add_subparsers(dest="cmd", required=True)
 
     def add(name: str, fn, help_text: str) -> argparse.ArgumentParser:
@@ -546,6 +934,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--priority", type=int, default=100)
     p.add_argument("--path", action="append", default=[])
     p.add_argument("--depends-on", action="append", default=[])
+    p.add_argument("--requires", action="append", default=[], help="required host capability tags (e.g. macos,xcode)")
+    p.add_argument("--team-item", type=int, help="linked operational team board item id")
     add("requeue", cmd_requeue, "give a parked or cancelled task fresh attempts").add_argument("task")
     add("cancel", cmd_cancel, "stop a task").add_argument("task")
     p = add("priority", cmd_priority, "change a task's priority")
@@ -554,9 +944,11 @@ def parser() -> argparse.ArgumentParser:
     p = add("up", cmd_up, "start workers, or change how many run")
     p.add_argument("--harness")
     p.add_argument("--slots", type=int)
+    p.add_argument("--host", help="adjust target slots on a registered remote worker host")
     p = add("down", cmd_down, "stop workers after their current task (--now stops them immediately)")
     p.add_argument("--harness")
     p.add_argument("--now", action="store_true")
+    p.add_argument("--host", help="drain a harness on a registered remote worker host")
     add("drain", cmd_drain, "stop new authoring and audit jobs on every harness; in-flight work still lands")
     add("resume", cmd_resume, "undo `workboard drain`")
     add("finish-only", cmd_finish_only, "finish started work (reviews, takeovers, landing) and start nothing new"
@@ -674,7 +1066,8 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--audit")
     a.add_argument("--json", action="store_true")
     p = add("team", cmd_team, "a shared board for a team of agents: work, agreed updates and feedback")
-    p.add_argument("--socket", help=f"the board's socket (default: ${team.SOCKET_ENV})")
+    p.add_argument("--socket", help=f"the board's socket or ssh://host[/path] (default: ${team.SOCKET_ENV})")
+    p.add_argument("--json", action="store_true", help="with pulse: print JSON instead of the readable summary")
     p.add_argument("--once", action="store_true", help="with connect: run one round and stop")
     p.add_argument("--dry-run", action="store_true", help="with connect: read, print what would be done, and change nothing")
     p.add_argument("verb", help="serve, start, finish, board, history, add, take, note, hand, ask, done, validate, refute, confirm, "
@@ -685,6 +1078,34 @@ def parser() -> argparse.ArgumentParser:
     p = add("dashboard", cmd_dashboard, "serve the control room page")
     p.add_argument("--host")
     p.add_argument("--port", type=int)
+    p = add("serve", cmd_serve, "serve the multi-machine HTTP coordinator API (/v1/*)")
+    p.add_argument("--bind", help="bind address host:port (default: [coordinator] bind)")
+    p.add_argument("--tls-terminated", action="store_true", help="allow non-private bind behind an HTTPS reverse proxy")
+    add("coordinator-rpc", cmd_coordinator_rpc, "handle one framed coordinator JSON RPC call on stdin (used over SSH)")
+    add("flush", cmd_flush, "replay any spooled task/audit completions saved while offline").add_argument("--json", action="store_true")
+    p = add("host", cmd_host, "register, inspect, drain or revoke remote worker hosts")
+    hsub = p.add_subparsers(dest="host_cmd", required=True)
+    ha = hsub.add_parser("add", help="register a remote worker host and print its bearer token once")
+    ha.add_argument("host_id")
+    ha.add_argument("--tags", action="append", help="comma-separated capability tags, e.g. macos,arm64,xcode")
+    ha.add_argument("--can-land", action="store_true", help="allow this host to run post-rebase platform landings")
+    ha.add_argument("--json", action="store_true")
+    hsub.add_parser("list", help="list registered worker hosts and their live status").add_argument("--json", action="store_true")
+    ht = hsub.add_parser("tags", help="set capability tags for a host")
+    ht.add_argument("host_id")
+    ht.add_argument("tags", help="comma-separated tags")
+    ht.add_argument("--unpin", action="store_true", help="allow the host's own workboard.toml tags to update this list")
+    hsub.add_parser("drain", help="stop new authoring/audit claims on one host").add_argument("host_id")
+    hsub.add_parser("resume", help="undo `workboard host drain`").add_argument("host_id")
+    hsub.add_parser("allow-land", help="authorize a trusted host for delegated platform landings").add_argument("host_id")
+    hsub.add_parser("deny-land", help="remove delegated landing authorization").add_argument("host_id")
+    hsub.add_parser("rotate-token", help="issue a new bearer token for a host").add_argument("host_id")
+    hsub.add_parser("revoke", help="revoke a host's token and reclaim its active leases").add_argument("host_id")
+    p = add("pull-team", cmd_pull_team, "queue actionable chores and validated findings from the operational team board")
+    p.add_argument("--item", type=int, help="pull one specific team board item id")
+    p.add_argument("--requires", action="append", default=[], help="capability tags required for queued tasks")
+    p.add_argument("--socket", help="team board socket or ssh://host/path (default: [team_board] socket)")
+    p.add_argument("--json", action="store_true")
     return top
 
 
@@ -692,7 +1113,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         return int(args.fn(args) or 0)
-    except (config.ConfigError, tasks.TaskError, audits.AuditError, ValueError, KeyError, RuntimeError) as exc:
+    except (config.ConfigError, tasks.TaskError, audits.AuditError,
+            coordinator.CoordinatorError, coordinator.CoordinatorTransportError,
+            ValueError, KeyError, RuntimeError) as exc:
         print(f"workboard: {exc}", file=sys.stderr)
         return 2
 

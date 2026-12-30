@@ -44,7 +44,7 @@ The same run in the web console (`workboard dashboard`): what each plan has left
 
 Workboard is a work queue and a control room. It hands tasks to agent CLIs (Claude Code, Codex, or any other that runs unattended), has an agent from a different vendor review each result, lands approved work on your main branch, and shows one page where a human sees what is happening and makes the decisions the fleet should not make for itself.
 
-Python 3.11 or newer, standard library only, macOS and Linux. It runs on one machine today; [docs/vision.md](docs/vision.md) covers what comes next. Early software: version 0.1, interfaces may change.
+Python 3.11 or newer, standard library only, macOS and Linux. It runs on one machine out of the box, and scales across several machines over SSH or HTTP(S) with one coordinator and stateless worker hosts ([docs/multi-machine.md](docs/multi-machine.md)). Early software: version 0.1, interfaces may change.
 
 If you are a coding agent, read [AGENTS.md](AGENTS.md) first.
 
@@ -73,7 +73,6 @@ Each subscription caps usage, though, which is why heavy users stack several. Do
 
 - **Subscription terms.** Some vendors treat automated, unattended use differently from interactive use, and some plans exclude it. Check each vendor's current terms before running a fleet on a personal plan.
 - **Permissions.** Agents run unattended with permission to edit files and run commands in their worktree. The human checkpoint is at review and build sign-off, not per command. Run the fleet on a machine and account where that is acceptable, and keep client or regulated code out unless you add a sandbox around the agents.
-- **More than one machine.** Leases, the landing lock and worktrees are local. [docs/multi-machine.md](docs/multi-machine.md) is the design for several machines; it is not built yet.
 
 ## The Workboard delivery cycle
 
@@ -202,6 +201,8 @@ harness: claude
 | `priority` | Higher is claimed first. Default 100. |
 | `paths` | Where the task expects to write. Advisory: fresh work is steered away from paths already in flight, and never refused. |
 | `depends_on` | Tasks that must be done before this one is ready. |
+| `requires` | Host capability tags required to author and land this slice (for example `[macos, xcode]`). Empty matches any host. |
+| `team_item` | Optional `workboard team` item number linked to this slice; landing posts a completion note with the commit SHA. |
 | `lease_min` | Minutes an author gets per attempt. |
 | `harness` | A mild preference for which harness authors it. |
 
@@ -261,6 +262,7 @@ quota_patterns = ["usage limit", "insufficient_quota", "429 Too Many"]
 | `quota_patterns` | Regular expressions that mark the agent's output as a quota stop. |
 | `cooldown_min` | How long a harness rests after a quota stop. Default 30. |
 | `usage`, `usage_command` | Where its remaining allowance is read from (see [Subscriptions and pace](#subscriptions-and-pace)). |
+| `account` | Optional subscription label shared across hosts signed in to the same plan, so the coordinator paces that subscription once across machines. |
 | `env`, `env_unset` | Environment variables to set or remove for this agent. |
 
 Agents run unattended inside the task worktree, so the command needs whatever flag lets that CLI edit files and run commands without asking. Read your CLI's documentation on what that grants.
@@ -454,12 +456,16 @@ The dashboard binds to `127.0.0.1`. Every write needs a token that only the serv
 | `workboard status [--json]` | Summary, usage, build train and interventions |
 | `workboard board` | Every task, one per line |
 | `workboard show <task>` | One task with its history |
-| `workboard add <id> --title ...` | Queue a task without a file; the brief comes from `--brief` or stdin |
+| `workboard add <id> --title ...` | Queue a task without a file (`--requires`, `--team-item`, `--brief` or stdin) |
 | `workboard priority <task> <n>` | Change a task's priority |
 | `workboard requeue <task>` | Give a parked or cancelled task fresh attempts |
 | `workboard cancel <task>` | Stop a task |
-| `workboard up [--harness h] [--slots n]` | Start workers or change how many run |
-| `workboard down [--harness h] [--now]` | Stop workers after their current task, or immediately |
+| `workboard up [--harness h] [--slots n] [--host m]` | Start workers or change how many run (locally or on a registered remote host) |
+| `workboard down [--harness h] [--now] [--host m]` | Stop workers after their current task, or immediately |
+| `workboard serve [--bind host:port]` | Serve the multi-machine HTTP coordinator API (`/v1/*`) |
+| `workboard host add\|list\|tags\|drain\|resume\|allow-land\|deny-land\|rotate-token\|revoke` | Register, inspect, steer and revoke remote worker hosts ([docs/multi-machine.md](docs/multi-machine.md)) |
+| `workboard flush` | Replay any spooled task/audit completions saved while a roaming worker was offline |
+| `workboard pull-team [--item n] [--requires tags]` | Import actionable chores and validated findings (`step=fix`) from `[team_board] socket` into the coding queue |
 | `workboard drain` / `workboard resume` | Stop handing out new authoring and audit jobs on every harness while reviews and landing finish the work in flight, and undo it |
 | `workboard finish-only on\|off` | Hand out reviews, takeovers and landing only, never a task or audit job that has not started, and undo it |
 | `workboard landing-hold on\|off` | Hold every landing so main stays at its current commit, and release it |
@@ -576,6 +582,7 @@ One server owns the database. Members reach it through a Unix socket, and the ke
 # team.toml
 [team]
 person = "adrian"                      # you; never a member
+person_uid = 1000                      # optional: your own OS account, for direct CLI/SSH/MCP access
 db = "/var/lib/team/board.db"
 socket = "/run/team/board.sock"
 lease_minutes = 60                     # work with no note for this long returns to the team
@@ -644,7 +651,7 @@ One member cannot fill both sides of either check under any verb: a finding cann
 
 **What you say has an effect.** One member answers; if you addressed someone, that member goes first. A request becomes an item with an owner. Messages are short (`message_length`, 400 characters). A correction becomes a rule that every member reads at the start of every run until you drop it. A member may disagree with you once on a subject, with a reason, and then does what you decided.
 
-The relay uses `heard`, `answered`, `pause`, `drop_rule`, `drop_duty`, `outbox`, `sent` and `log`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.
+The relay uses `heard`, `answered`, `pause`, `drop_rule`, `drop_duty`, `outbox`, `sent` and `log`. When `person_uid` is set in `[team]` (an OS account distinct from every member), your own account—locally or from another machine over `WORKBOARD_TEAM_SOCKET=ssh://host/run/team/board.sock`—may also call `pulse`, `board`, `history`, `heard` (`say`), `answered` (`answer`), `working`, `note`, `add` (for non-finding work), `pause`, `drop_rule`, `drop_duty` and `log`, and `workboard team mcp` exposes those operations over stdio MCP for interactive coding agents on your laptop. `working key=<slug> summary="..." [status=working|staged|landed|done] [branch=...] [paths=...] [item=N] [eta=...]` announces active coding or upcoming deployments in `active_work` so every operational member sees what is in flight or just shipped without disrupting four-eyes checks or draining the relay's `outbox`. An answer recorded here is direction, not authority: anything that needs your approval must check it where the credential is held. Posts containing an email address, full postcode, phone number or credential are refused, which catches mistakes, not a determined leak. The log is append-only and chained; `workboard team verify-log team.toml` checks it, and a copy kept elsewhere is what proves nobody rewrote the whole of it.
 
 ### Following an incident across shifts
 
@@ -827,12 +834,11 @@ Run the delivery queue on one host at a time. Use the source host for steps 1–
 4. Preserve the local state listed by `move-check` after closing processes that write to it. The database holds queue history, jobs and inboxes. Handoffs, builds and audits also have evidence files. Include any separate activity state directory if its job and message history should travel. Keep the source available until the destination is verified.
 5. On the destination, clone the repository, install the project toolchain and agent CLIs, and sign in. Restore the saved state. List archived refs with `git ls-remote origin 'refs/archive/<date>/*'`, substituting the archive date and configured remote. Fetch the exact ref for each unfinished task, verify its commit against the handoff and restore its worktree. Run `workboard sync` and inspect `workboard status` before `workboard resume` and `workboard up`.
 
-[docs/multi-machine.md](docs/multi-machine.md) is the separate design for running workers on several machines at once.
+[docs/multi-machine.md](docs/multi-machine.md) covers running workers on several machines at once—over zero-port `ssh://` or `http(s)://` per-host tokens on a LAN, over Tailscale/WireGuard, or behind an HTTPS reverse proxy—including `refs/workboard/*` code handoff, zero-loss dirty WIP takeovers, capability `tags`/`requires`, delegated platform landings, per-account pacing and `[team_board]` operational sync.
 
 ## Limits
 
-- One machine. Every worker for a project runs on the same host. [docs/multi-machine.md](docs/multi-machine.md) is the design for several.
-- Allowance is read per harness. Two harnesses signed in to the same subscription each see the whole allowance; grouping by account is part of the multi-machine design.
+- Two harnesses on one machine signed in to the same subscription see the same local allowance unless they share an `account` label (`[harness.<name>] account = "..."`).
 - The reviewer reads the branch as authored; the commit that lands is that branch rebased and guarded again.
 - A failed build lists the tasks landed since the last good one. It does not bisect them.
 

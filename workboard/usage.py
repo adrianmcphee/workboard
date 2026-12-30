@@ -238,15 +238,17 @@ def collect(cfg: Config, now: float | None = None, home: Path | None = None, rec
         except Exception as exc:
             entry = {"source": "error", "windows": [], "extras": [], "fetched_at": None, "error": str(exc)[:160]}
         entry["harness"] = name
+        entry["account"] = harness.account or name
+        sample_key = harness.account or name
         fetched = entry.get("fetched_at")
         age = now - float(fetched) if isinstance(fetched, (int, float)) else None
         entry["age_s"] = round(age) if age is not None else None
         entry["stale"] = age is None or age > STALE_S
         for win in entry["windows"]:  # type: ignore[union-attr]
-            if isinstance(fetched, (int, float)) and (name, win["label"], fetched) not in seen:
-                fresh.append({"t": fetched, "harness": name, "label": win["label"], "used_pct": win["used_pct"],
+            if isinstance(fetched, (int, float)) and (sample_key, win["label"], fetched) not in seen:
+                fresh.append({"t": fetched, "harness": sample_key, "label": win["label"], "used_pct": win["used_pct"],
                               "resets_at": win["resets_at"]})
-            project(name, win, fetched if isinstance(fetched, (int, float)) else None, samples, now, cfg.usage_reserve_pct)
+            project(sample_key, win, fetched if isinstance(fetched, (int, float)) else None, samples, now, cfg.usage_reserve_pct)
         binding = [w for w in entry["windows"] if w.get("binding")]  # type: ignore[union-attr]
         worst = max(binding, key=lambda w: (_RANK.get(str(w["pace"]), 0), float(w["used_pct"])), default=None)
         entry["pace"] = str(worst["pace"]) if worst else "unknown"
@@ -283,8 +285,121 @@ def snapshot(cfg: Config, max_age_s: float = 60.0, now: float | None = None) -> 
     return snap
 
 
-def entry_for(snap: dict[str, object], harness: str) -> dict[str, object] | None:
-    return next((e for e in snap.get("harnesses", []) if e.get("harness") == harness), None)  # type: ignore[union-attr]
+def merge_fleet(cfg: Config, local_snap: dict[str, object], host_usages: list[dict[str, object]],
+                now: float | None = None, record: bool = True) -> dict[str, object]:
+    """Combine local and remote hosts' usage readings, grouping shared subscription `account` labels once."""
+    now = now or float(local_snap.get("generated_at") or time.time())
+    if not host_usages:
+        return local_snap
+    samples = _samples(cfg, now)
+    seen = {(s.get("harness"), s.get("label"), s.get("t")) for s in samples}
+    fresh: list[dict[str, object]] = []
+    by_account: dict[str, dict[str, object]] = {}
+    all_raw: list[tuple[str, dict[str, object]]] = [("local", e) for e in local_snap.get("harnesses", [])]  # type: ignore[union-attr]
+    for host_item in host_usages:
+        hid = str(host_item.get("host_id") or "remote")
+        snap = host_item.get("usage") or {}
+        if isinstance(snap, dict):
+            for entry in snap.get("harnesses", []) or []:
+                if isinstance(entry, dict):
+                    all_raw.append((hid, entry))
+
+    for hid, raw in all_raw:
+        h_name = str(raw.get("harness") or "")
+        explicit_account = str(raw.get("account") or "").strip()
+        if not explicit_account or explicit_account == h_name:
+            cfg_h = cfg.harnesses.get(h_name)
+            account = (cfg_h.account if cfg_h and cfg_h.account else "") or (h_name if hid == "local" else f"{hid}:{h_name}")
+        else:
+            account = explicit_account
+        fetched = raw.get("fetched_at")
+        has_windows = bool(raw.get("windows"))
+        prev = by_account.get(account)
+        if prev is not None:
+            prev_has = bool(prev.get("windows"))
+            prev_t = float(prev["fetched_at"]) if isinstance(prev.get("fetched_at"), (int, float)) else -1.0
+            cur_t = float(fetched) if isinstance(fetched, (int, float)) else -1.0
+            if prev_has and (not has_windows or cur_t < prev_t):
+                if h_name and h_name not in prev["harnesses"]:  # type: ignore[operator]
+                    prev["harnesses"].append(h_name)  # type: ignore[union-attr]
+                if hid not in prev["hosts"]:  # type: ignore[operator]
+                    prev["hosts"].append(hid)  # type: ignore[union-attr]
+                continue
+        copied_windows = [dict(w) for w in (raw.get("windows") or []) if isinstance(w, dict)]
+        age = now - float(fetched) if isinstance(fetched, (int, float)) else None
+        stale = age is None or age > STALE_S or not copied_windows
+        for win in copied_windows:
+            if isinstance(fetched, (int, float)) and (account, win.get("label"), fetched) not in seen:
+                fresh.append({"t": fetched, "harness": account, "label": win.get("label"),
+                              "used_pct": win.get("used_pct"), "resets_at": win.get("resets_at")})
+                seen.add((account, win.get("label"), fetched))
+            project(account, win, fetched if isinstance(fetched, (int, float)) else None,
+                    samples + fresh, now, cfg.usage_reserve_pct)
+        binding_wins = [w for w in copied_windows if w.get("binding")]
+        worst = max(binding_wins, key=lambda w: (_RANK.get(str(w.get("pace")), 0), float(w.get("used_pct") or 0)),
+                    default=None)
+        harnesses_list = list(prev["harnesses"]) if prev else []  # type: ignore[arg-type]
+        if h_name and h_name not in harnesses_list:
+            harnesses_list.append(h_name)
+        hosts_list = list(prev["hosts"]) if prev else []  # type: ignore[arg-type]
+        if hid not in hosts_list:
+            hosts_list.append(hid)
+        by_account[account] = {
+            "harness": h_name or account,
+            "account": account,
+            "harnesses": harnesses_list,
+            "hosts": hosts_list,
+            "source": raw.get("source", "remote"),
+            "windows": copied_windows,
+            "extras": list(raw.get("extras") or []),
+            "fetched_at": fetched,
+            "age_s": round(age) if age is not None else None,
+            "stale": stale,
+            "pace": str(worst["pace"]) if worst else "unknown",
+            "binding_window": worst["label"] if worst else None,
+            **({"error": raw["error"]} if raw.get("error") and not copied_windows else {}),
+        }
+
+    if record and fresh:
+        try:
+            cfg.state.mkdir(parents=True, exist_ok=True)
+            with open(cfg.state / "usage-samples.jsonl", "a", encoding="utf-8") as fh:
+                for row in fresh:
+                    fh.write(json.dumps(row) + "\n")
+        except OSError:
+            pass
+
+    entries: list[dict[str, object]] = []
+    emitted_accounts: set[str] = set()
+    for name, h_cfg in cfg.harnesses.items():
+        acc = h_cfg.account or name
+        if acc in by_account:
+            emitted_accounts.add(acc)
+            item = dict(by_account[acc])
+            item["harness"] = name
+            entries.append(item)
+    for acc, item in by_account.items():
+        if acc not in emitted_accounts:
+            out_item = dict(item)
+            out_item["harness"] = acc
+            entries.append(out_item)
+    return {
+        "generated_at": now, "policy": cfg.usage_policy, "reserve_pct": cfg.usage_reserve_pct,
+        "harnesses": entries, "accounts": list(by_account.values()),
+    }
+
+
+def entry_for(snap: dict[str, object], harness: str, account: str = "") -> dict[str, object] | None:
+    if account:
+        for item in snap.get("accounts", []) or []:  # type: ignore[union-attr]
+            if item.get("account") == account:
+                return item
+    hit = next((e for e in snap.get("harnesses", []) if e.get("harness") == harness), None)  # type: ignore[union-attr]
+    if hit:
+        return hit
+    if account:
+        return next((e for e in snap.get("harnesses", []) if e.get("account") == account), None)  # type: ignore[union-attr]
+    return None
 
 
 def binding(entry: dict[str, object] | None) -> dict[str, object] | None:
@@ -294,7 +409,7 @@ def binding(entry: dict[str, object] | None) -> dict[str, object] | None:
 
 
 def claim_verdict(snap: dict[str, object], harness: str, active_coding: int, slots: int,
-                  live: set[str]) -> dict[str, object]:
+                  live: set[str], *, account: str = "") -> dict[str, object]:
     """May this harness take new authoring work?
 
     The automation never lowers total throughput on its own. It stops a harness only at its reserve,
@@ -302,7 +417,7 @@ def claim_verdict(snap: dict[str, object], harness: str, active_coding: int, slo
     otherwise expire unused. Every other trade-off is left to a human as a potential intervention.
     """
     allow = {"allow": True, "reason": "ok"}
-    me = entry_for(snap, harness)
+    me = entry_for(snap, harness, account=account)
     if snap.get("policy") != "enforce" or not me or me.get("stale") or me.get("pace") in (None, "unknown"):
         return allow
     win = binding(me)
@@ -314,8 +429,13 @@ def claim_verdict(snap: dict[str, object], harness: str, active_coding: int, slo
                 "retry_after_s": max(60, int(float(win["resets_at"]) - now))}
     if me["pace"] != "over":
         return allow
-    donors = sorted(h for h in live - {harness}
-                    if (entry_for(snap, h) or {}).get("pace") == "under" and not (entry_for(snap, h) or {}).get("stale"))
+    my_acc = str(me.get("account") or account or harness)
+    donors = sorted(
+        h for h in live - {harness, my_acc}
+        if (entry_for(snap, h, account=h) or {}).get("pace") == "under"
+        and not (entry_for(snap, h, account=h) or {}).get("stale")
+        and str((entry_for(snap, h, account=h) or {}).get("account") or h) != my_acc
+    )
     if not donors:
         return allow
     rate, hours = float(win.get("rate_pct_per_h") or 0.0), float(win.get("hours_to_reset") or 0.0)

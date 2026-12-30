@@ -133,7 +133,8 @@ def audit_cards(conn: sqlite3.Connection) -> list[dict[str, object]]:
     return cards
 
 
-def fleet_cards(conn: sqlite3.Connection) -> list[dict[str, object]]:
+def fleet_cards(conn: sqlite3.Connection, cfg: Config | None = None) -> list[dict[str, object]]:
+    import time
     from . import directives, queue
     cards: list[dict[str, object]] = []
     if queue.draining(conn):
@@ -168,6 +169,50 @@ def fleet_cards(conn: sqlite3.Connection) -> list[dict[str, object]]:
                           f"Landing failed {len(fails)} times in a row for the same reason",
                           f"Latest error: {fails[0][0]}. Nothing has landed since.",
                           "Fix what the error names, then run: workboard land"))
+    if cfg is not None:
+        now = time.time()
+        cutoff = now - max(float(cfg.heartbeat_ttl_s) * 2.0, 120.0)
+        master_tags = set(cfg.effective_tags)
+        live_tag_sets = [master_tags]
+        land_tag_sets = [master_tags]
+        for hrow in conn.execute("SELECT * FROM hosts WHERE revoked=0").fetchall():
+            seen = hrow["last_seen_at"]
+            htags = set(store.loads(hrow["tags_json"]))
+            slots = store.loads_dict(hrow["slots_json"])
+            has_workers = any(int(v or 0) > 0 for v in slots.values())  # type: ignore[arg-type]
+            if seen is not None and float(seen) >= cutoff:
+                if not hrow["draining"]:
+                    live_tag_sets.append(htags)
+                if hrow["can_land"]:
+                    land_tag_sets.append(htags)
+            elif seen is not None and has_workers:
+                mins = round((now - float(seen)) / 60.0)
+                cards.append(card("HIGH", "host_unreachable",
+                                  f"Worker host `{hrow['host_id']}` has not checked in for {mins} min",
+                                  "Any lease it held returns to the queue once its heartbeat expires.",
+                                  f"workboard host list   (or revoke if retired: workboard host revoke {hrow['host_id']})"))
+        unmatched: list[str] = []
+        unlandable: list[str] = []
+        for trow in conn.execute("SELECT task_id, status, requires_json FROM tasks "
+                                 "WHERE status IN ('READY','NEEDS_TAKEOVER','LANDING')").fetchall():
+            req = store.loads(trow["requires_json"])
+            if not req:
+                continue
+            if trow["status"] == "LANDING":
+                if not any(queue.satisfies_requires(req, ts) for ts in land_tag_sets):
+                    unlandable.append(f"`{trow['task_id']}` ({', '.join(req)})")
+            elif not any(queue.satisfies_requires(req, ts) for ts in live_tag_sets):
+                unmatched.append(f"`{trow['task_id']}` ({', '.join(req)})")
+        if unmatched:
+            cards.append(card("HIGH", "missing_host_tags",
+                              f"{len(unmatched)} ready task(s) need host capabilities no active machine offers",
+                              "Waiting: " + ", ".join(unmatched[:5]) + ".",
+                              "Connect a worker host with those tags (`workboard host add <host> --tags ...`)."))
+        if unlandable:
+            cards.append(card("HIGH", "missing_landing_host",
+                              f"{len(unlandable)} reviewed task(s) need an authorized landing host for their platform guards",
+                              "Waiting in LANDING: " + ", ".join(unlandable[:5]) + ".",
+                              "Grant `--can-land` to a trusted worker with those tags (`workboard host allow-land <host>`)."))
     return cards
 
 
@@ -189,7 +234,7 @@ def collect(cfg: Config, conn: sqlite3.Connection, snap: dict[str, object], slot
             manifest: dict[str, object], compiling: dict[str, object] | None = None) -> list[dict[str, object]]:
     cards: list[dict[str, object]] = []
     for source in (lambda: usage_cards(cfg, snap, slots), lambda: task_cards(conn), lambda: train_cards(manifest),
-                   lambda: audit_cards(conn), lambda: fleet_cards(conn), lambda: compile_cards(cfg, compiling)):
+                   lambda: audit_cards(conn), lambda: fleet_cards(conn, cfg), lambda: compile_cards(cfg, compiling)):
         try:
             cards.extend(source())
         except Exception as exc:  # one broken source must not hide the others

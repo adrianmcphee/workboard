@@ -20,11 +20,13 @@ CREATE TABLE IF NOT EXISTS tasks (
   lease_min INTEGER NOT NULL,
   paths_json TEXT NOT NULL DEFAULT '[]',
   depends_json TEXT NOT NULL DEFAULT '[]',
+  requires_json TEXT NOT NULL DEFAULT '[]',
   brief_path TEXT NOT NULL,
   source TEXT NOT NULL DEFAULT 'file',
   status TEXT NOT NULL DEFAULT 'BLOCKED',
   attempts INTEGER NOT NULL DEFAULT 0,
   lease_owner TEXT,
+  lease_host TEXT,
   lease_harness TEXT,
   lease_token TEXT,
   lease_pid INTEGER,
@@ -34,6 +36,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   author_harness TEXT,
   avoid_harness TEXT,
   candidate_sha TEXT,
+  wip_sha TEXT,
+  notes_text TEXT NOT NULL DEFAULT '',
+  takeover_text TEXT NOT NULL DEFAULT '',
+  team_item INTEGER,
   landed_sha TEXT,
   landed_at REAL,
   reason TEXT,
@@ -45,6 +51,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   role TEXT NOT NULL,
   harness TEXT NOT NULL,
   worker TEXT NOT NULL,
+  host TEXT NOT NULL DEFAULT '',
   started_at REAL NOT NULL,
   ended_at REAL,
   outcome TEXT,
@@ -91,11 +98,13 @@ CREATE TABLE IF NOT EXISTS audit_jobs (
   brief_path TEXT NOT NULL,
   evidence_dir TEXT NOT NULL,
   resource TEXT,
+  requires_json TEXT NOT NULL DEFAULT '[]',
   avoid_harness TEXT,
   status TEXT NOT NULL,
   lease_min INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   lease_owner TEXT,
+  lease_host TEXT,
   lease_harness TEXT,
   lease_token TEXT,
   lease_pid INTEGER,
@@ -217,7 +226,44 @@ CREATE TABLE IF NOT EXISTS active_builds (
   cmd TEXT NOT NULL DEFAULT '',
   started_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hosts (
+  host_id TEXT PRIMARY KEY,
+  token_hash TEXT,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  tags_pinned INTEGER NOT NULL DEFAULT 0,
+  can_land INTEGER NOT NULL DEFAULT 0,
+  draining INTEGER NOT NULL DEFAULT 0,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  harnesses_json TEXT NOT NULL DEFAULT '{}',
+  slots_json TEXT NOT NULL DEFAULT '{}',
+  target_slots_json TEXT NOT NULL DEFAULT '{}',
+  usage_json TEXT NOT NULL DEFAULT '{}',
+  compile_json TEXT NOT NULL DEFAULT '{}',
+  active_builds_json TEXT NOT NULL DEFAULT '[]',
+  load REAL NOT NULL DEFAULT 0,
+  cores INTEGER,
+  free_gib REAL NOT NULL DEFAULT 0,
+  last_seen_at REAL,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lease_receipts (
+  token TEXT PRIMARY KEY,
+  response_json TEXT NOT NULL,
+  at REAL NOT NULL
+);
 """
+
+MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("tasks", "requires_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "lease_host", "TEXT"),
+    ("tasks", "wip_sha", "TEXT"),
+    ("tasks", "notes_text", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "takeover_text", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "team_item", "INTEGER"),
+    ("attempts", "host", "TEXT NOT NULL DEFAULT ''"),
+    ("audit_jobs", "requires_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("audit_jobs", "lease_host", "TEXT"),
+)
 
 OPEN_STATUSES = ("BLOCKED", "READY", "CLAIMED", "AWAITING_REVIEW", "REVIEWING", "LANDING", "NEEDS_TAKEOVER", "NEEDS_TRIAGE")
 IN_FLIGHT = ("CLAIMED", "AWAITING_REVIEW", "REVIEWING", "LANDING", "NEEDS_TAKEOVER")
@@ -234,7 +280,18 @@ def connect_database(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=60000")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    cols_by_table: dict[str, set[str]] = {}
+    for table, column, spec in MIGRATIONS:
+        if table not in cols_by_table:
+            cols_by_table[table] = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols_by_table[table]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
+            cols_by_table[table].add(column)
 
 
 @contextmanager
@@ -271,3 +328,11 @@ def loads(text: str | None) -> list[str]:
         return [str(v) for v in value] if isinstance(value, list) else []
     except ValueError:
         return []
+
+
+def loads_dict(text: str | None) -> dict[str, object]:
+    try:
+        value = json.loads(text or "{}")
+        return dict(value) if isinstance(value, dict) else {}
+    except ValueError:
+        return {}

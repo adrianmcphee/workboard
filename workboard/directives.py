@@ -215,3 +215,31 @@ def prompt_lines(conn: sqlite3.Connection | None, *, harness: str, role: str,
         return []
     rows = matching(conn, harness=harness, role=role, task_id=task_id, now=now)
     return [f"- **Operator directive `{r['directive_id']}` ({r['mode']}, {r['scope']}):** {r['message']}" for r in rows]
+
+
+def mirror_active(conn: sqlite3.Connection, rows: list[dict[str, object]],
+                  now: float | None = None) -> list[dict[str, object]]:
+    """Mirror the coordinator's active directives into a worker host's local DB and stop matching compiles."""
+    ts = time.time() if now is None else now
+    signalled: list[dict[str, object]] = []
+    with store.write(conn):
+        conn.execute("DELETE FROM directives")
+        for idx, raw in enumerate(rows, 1):
+            did = str(raw.get("directive_id") or f"D-{idx:04d}")
+            seq = int(raw.get("seq") or idx)  # type: ignore[arg-type]
+            mode = str(raw.get("mode") or "instruction")
+            if mode not in MODES:
+                continue
+            expires = float(raw["expires_at"]) if raw.get("expires_at") is not None else None  # type: ignore[arg-type]
+            h_val = (str(raw.get("scope_harness") or "").strip()) or None
+            r_val = (str(raw.get("scope_role") or "").strip()) or None
+            t_val = (str(raw.get("scope_task") or "").strip()) or None
+            conn.execute(
+                "INSERT OR REPLACE INTO directives (directive_id, seq, active, created_at, expires_at, cleared_at, "
+                "scope_harness, scope_role, scope_task, mode, message) VALUES (?,?,1,?,?,NULL,?,?,?,?,?)",
+                (did, seq, float(raw.get("created_at") or ts), expires, h_val, r_val, t_val, mode,  # type: ignore[arg-type]
+                 str(raw.get("message") or "")),
+            )
+            if mode in ("cancel_builds", "abort_leases"):
+                signalled.extend(_cancel_builds_in_tx(conn, harness=h_val, role=r_val, task_id=t_val))
+    return signalled

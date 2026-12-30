@@ -159,3 +159,60 @@ def acknowledge(conn: sqlite3.Connection, session: str, message_id: str) -> None
         )
         if not result.rowcount:
             raise ValueError(f"message {message_id} does not belong to session {session}")
+
+
+def run_remote(client, command: list[str], *, cwd: Path, root: Path, session: str = "",
+               harness: str = "", task: str = "", private: bool = False) -> int:
+    """Run a foreground command on a worker host while recording heartbeats and exit on the coordinator."""
+    if not command:
+        raise ValueError("supply a command after --")
+    if not cwd.is_dir():
+        raise ValueError(f"working directory does not exist: {cwd}")
+    session = session or os.environ.get(SESSION_ENV) or getpass.getuser()
+    harness = harness or os.environ.get("WORKBOARD_HARNESS", "")
+    task = task or os.environ.get("WORKBOARD_TASK", "")
+    job_id = uuid.uuid4().hex
+    parent_id = os.environ.get(JOB_ENV)
+    head = _head(cwd)
+    client.call("activity.job_start", {
+        "id": job_id, "session": session, "parent_id": parent_id, "harness": harness,
+        "task": task, "cwd": str(cwd), "head": head,
+        "argv": recorded_arguments(command, private),
+    })
+    env = {**os.environ, SESSION_ENV: session, JOB_ENV: job_id,
+           "WORKBOARD_HARNESS": harness, "WORKBOARD_TASK": task, "WORKBOARD_ROOT": str(root)}
+    code = None
+    process = None
+    try:
+        process = subprocess.Popen(command, cwd=cwd, env=env)
+        try:
+            client.call("activity.job_heartbeat", {"id": job_id, "pid": process.pid})
+        except Exception:
+            pass
+        while True:
+            try:
+                code = process.wait(timeout=HEARTBEAT_S)
+                break
+            except subprocess.TimeoutExpired:
+                try:
+                    client.call("activity.job_heartbeat", {"id": job_id, "pid": process.pid})
+                except Exception:
+                    pass
+    except KeyboardInterrupt:
+        if process is not None:
+            try:
+                code = process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        return 130
+    except OSError as exc:
+        code = 127 if isinstance(exc, FileNotFoundError) else 126
+        print(f"workboard: cannot start command: {exc.strerror}", file=sys.stderr)
+    finally:
+        if code is not None:
+            try:
+                client.call("activity.job_finish", {"id": job_id, "session": session, "exit_code": code}, retries=3)
+            except Exception:
+                pass
+    assert code is not None
+    return 128 - code if code < 0 else code
