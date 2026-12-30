@@ -29,10 +29,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import socket
 import socketserver
 import sqlite3
+import subprocess
 from datetime import datetime
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import struct
 import sys
@@ -44,9 +47,13 @@ from . import duties, store
 from .refused import Refused
 
 SOCKET_ENV = "WORKBOARD_TEAM_SOCKET"
+DEFAULT_REMOTE_SOCKET = "/run/team/board.sock"
+SAFE_REMOTE_PATH = re.compile(r"/[A-Za-z0-9._/-]+")
 MAX_REQUEST = 64 * 1024
 KINDS = ("incident", "support", "growth", "fix", "chore", "finding", "gap")
 RESPONSES = ("answer", "do", "rule", "disagree")
+WORK_STATUSES = ("working", "staged", "landed", "done")
+WORK_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}")
 PREFIX = re.compile(r"[a-z][a-z0-9]{0,15}")  # what a connector's refs start with, before the colon
 MAX_REF = 200
 COVERED = "already covers"        # in the refusal of a second open item for one ref; a connector reads it
@@ -115,6 +122,11 @@ CREATE TABLE IF NOT EXISTS connectors (
   member TEXT PRIMARY KEY, prefix TEXT NOT NULL, first_seen REAL NOT NULL, last_call REAL);
 CREATE TABLE IF NOT EXISTS closed_outside (
   item INTEGER PRIMARY KEY REFERENCES items(id), connector TEXT NOT NULL, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS active_work (
+  key TEXT PRIMARY KEY, who TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'working' CHECK (status IN ('working','staged','landed','done')),
+  branch TEXT NOT NULL DEFAULT '', paths TEXT NOT NULL DEFAULT '', item INTEGER,
+  eta TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL, expires_at REAL NOT NULL);
 CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON log BEGIN SELECT RAISE(ABORT, 'the log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, 'the log is append-only'); END;
 """
@@ -173,6 +185,13 @@ class Team(duties.Duties):
         self.person: str = settings.get("person", "person")
         if self.person in self.members:
             raise Refused("the person cannot also be a member")
+        raw_person_uid = settings.get("person_uid")
+        if raw_person_uid is not None:
+            if isinstance(raw_person_uid, bool) or not isinstance(raw_person_uid, int):
+                raise Refused("person_uid is an integer account id")
+            if any(m.get("uid") == raw_person_uid for m in self.members.values()):
+                raise Refused("the person cannot share an account with a member")
+        self.person_uid: int | None = raw_person_uid
         if duties.BOARD in self.members:
             raise Refused(f"no member can be called {duties.BOARD}: the board writes under that name itself")
         self.connectors, self.workers, self.checkers = roles(self.members)
@@ -279,6 +298,8 @@ class Team(duties.Duties):
     def do_add(self, who, kind, title, details="", ref=None, next="", outside=None, to=None, impact=None, again=False):
         if kind not in KINDS:
             raise Refused(f"kind is one of {', '.join(KINDS)}")
+        if who == self.person and kind == "finding":
+            raise Refused("a member who sees a problem adds the finding, so two members can check it; use kind=fix or kind=chore")
         if to and to not in self.workers:
             raise Refused(f"offer it to one of {', '.join(self.workers)}")
         prefix = self.connectors.get(who)
@@ -322,6 +343,8 @@ class Team(duties.Duties):
         row = self._row("items", item)
         if row["state"] == "done":
             raise Refused(f"item {item} is done")
+        if who == self.person and outside is not None:
+            raise Refused("outside= is for a connector or a member reading outside records")
         if row["owner"] == who or next:  # a colleague adds what they saw; the next step and the lease are the owner's
             self._own(who, item)
             lease = None if row["state"] == "waiting" else self.clock() + self.lease_s
@@ -781,10 +804,14 @@ class Team(duties.Duties):
         self._log(self.person, "drop rule", f"rule {rule}")
         return {"rule": rule}
 
-    # -- the relay: the only member that talks to the outside
+    # -- the relay and the owner: talking to the outside
 
-    def _relay(self, who):
-        if not self.members[who].get("relay"):
+    def _only_relay(self, who: str) -> None:
+        if not self.members.get(who, {}).get("relay"):
+            raise Refused("only the relay can do that")
+
+    def _relay(self, who: str) -> None:
+        if who != self.person and not self.members.get(who, {}).get("relay"):
             raise Refused("only the relay can do that")
 
     def do_pause(self, who, on):
@@ -802,17 +829,87 @@ class Team(duties.Duties):
         return {"log": [dict(r) for r in self.db.execute("SELECT * FROM log WHERE id>? ORDER BY id LIMIT 500", (int(after),))]}
 
     def do_outbox(self, who):
-        self._relay(who)
+        self._only_relay(who)
         rows = self.db.execute(MESSAGES + """WHERE p.sent_at IS NULL AND
             (p.about!='briefing' OR p.id=(SELECT MAX(id) FROM posts WHERE about='briefing'))
             ORDER BY p.urgent DESC, p.id""")
         return {"board": store.get_meta(self.db, "board_id"), "posts": [dict(r) for r in rows]}
 
     def do_sent(self, who, post):
-        self._relay(who)
+        self._only_relay(who)
         self._row("posts", post)
         self.db.execute("UPDATE posts SET sent_at=? WHERE id=? AND sent_at IS NULL", (self.clock(), post))
         return {"post": post}
+
+    # -- active work: what is being built, staged or just landed across machines
+
+    def _active_work(self, now: float) -> list[dict]:
+        rows = [dict(r) for r in self.db.execute(
+            "SELECT * FROM active_work WHERE status!='done' AND expires_at>? ORDER BY updated_at DESC, key", (now,))]
+        for row in rows:
+            row["age_minutes"] = int((now - row["updated_at"]) / 60)
+        return rows
+
+    def do_working(self, who: str, key: str, summary: str | None = None, status: str = "working",
+                   host: str | None = None, branch: str | None = None, paths: str | None = None,
+                   item: int | str | None = None, eta: str | None = None, hours: float | int | None = None) -> dict:
+        """Announce or update active development or upcoming releases so the operational team sees what is coming."""
+        clean_key = str(key or "").strip()
+        if not WORK_KEY.fullmatch(clean_key):
+            raise Refused("key is a short identifier such as vision-cards or macbook:explore")
+        if status not in WORK_STATUSES:
+            raise Refused(f"status is one of {', '.join(WORK_STATUSES)}")
+        old = self.db.execute("SELECT * FROM active_work WHERE key=?", (clean_key,)).fetchone()
+        if summary is None or not str(summary).strip():
+            if not old:
+                raise Refused("a summary is needed")
+            summary_text = str(old["summary"])
+        else:
+            summary_text = self._public(summary, "the summary", 300)
+
+        def _opt(val: str | None, col: str, label: str, limit: int) -> str:
+            if val is None:
+                return str(old[col]) if old else ""
+            return "" if not str(val).strip() else self._public(val, label, limit)
+
+        host_text = _opt(host, "host", "host", 80)
+        branch_text = _opt(branch, "branch", "branch", 120)
+        paths_text = _opt(paths, "paths", "paths", 300)
+        eta_text = _opt(eta, "eta", "eta", 120)
+        if item is None:
+            item_id = old["item"] if old else None
+        elif item in ("", 0, "0"):
+            item_id = None
+        else:
+            item_id = int(item)
+            self._row("items", item_id)
+        default_hours = 0.0 if status == "done" else 12.0 if status == "landed" else 6.0
+        try:
+            ttl_hours = default_hours if hours is None else float(hours)
+        except (TypeError, ValueError):
+            raise Refused("hours is a number between 0 and 168") from None
+        if not (0.0 <= ttl_hours <= 168.0):
+            raise Refused("hours is a number between 0 and 168")
+        now = self.clock()
+        expires_at = now if status == "done" else now + ttl_hours * 3600.0
+        self.db.execute(
+            """INSERT INTO active_work (key,who,host,summary,status,branch,paths,item,eta,updated_at,expires_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(key) DO UPDATE SET who=excluded.who, host=excluded.host, summary=excluded.summary,
+                 status=excluded.status, branch=excluded.branch, paths=excluded.paths, item=excluded.item,
+                 eta=excluded.eta, updated_at=excluded.updated_at, expires_at=excluded.expires_at""",
+            (clean_key, who, host_text, summary_text, status, branch_text, paths_text, item_id, eta_text, now, expires_at),
+        )
+        parts = [p for p in (
+            f"host={host_text}" if host_text else "",
+            f"branch={branch_text}" if branch_text else "",
+            f"paths={paths_text}" if paths_text else "",
+            f"item={item_id}" if item_id else "",
+            f"eta={eta_text}" if eta_text else "",
+        ) if p]
+        self._log(who, "working", f"work {clean_key}",
+                  f"[{status}] {summary_text}" + (f" ({', '.join(parts)})" if parts else ""))
+        return {"key": clean_key, "status": status, "expires_at": expires_at}
 
     # -- connectors: accounts that carry facts to and from a record kept elsewhere, and take no part in the work
 
@@ -933,10 +1030,21 @@ class Team(duties.Duties):
         done = [dict(r) for r in self.db.execute(
             "SELECT id, owner, title, evidence FROM items WHERE state='done' AND updated_at>? ORDER BY id", (now - 86400,))]
         self._show_steps(items + done)
-        return {"paused": bool(store.get_meta(self.db, "paused")), "quiet_connectors": self._quiet(), "items": items,
+        return {"paused": bool(store.get_meta(self.db, "paused")), "quiet_connectors": self._quiet(),
+                "active_work": self._active_work(now), "items": items,
                 "duties": self._duty_list(now), "colleagues": self._colleagues(now),
                 "done_in_the_last_day": done,
                 "rules": [dict(r) for r in self.db.execute("SELECT id, text FROM rules WHERE active=1 ORDER BY id")]}
+
+    def do_pulse(self, who):
+        """One read-only snapshot of operations, active coding/release work, questions, feedback and recent posts."""
+        board = self.do_board(who)
+        questions = [{**dict(q), "options": json.loads(q["options"])}
+                     for q in self.db.execute("SELECT * FROM questions WHERE answer IS NULL ORDER BY id")]
+        feedback = [dict(f) for f in self.db.execute(
+            "SELECT id, text, asked, about, owner, response, reply, at, answered_at FROM feedback ORDER BY id DESC LIMIT 15")]
+        posts = [dict(p) for p in self.db.execute(MESSAGES + "ORDER BY p.id DESC LIMIT 15")]
+        return {**board, "open_questions": questions, "recent_feedback": feedback, "recent_posts": posts}
 
     def do_start(self, who):
         """What a member reads first in every run: the news, the rules, and what waits on them."""
@@ -968,6 +1076,7 @@ class Team(duties.Duties):
             """SELECT id, text, asked, about FROM feedback WHERE response IS NULL AND (owner=? OR (owner IS NULL AND
                (asked IS NULL OR asked=? OR at<?)))""", (who, who, now - self.review_s)).fetchall()
         return {"paused": board["paused"], "quiet_connectors": board["quiet_connectors"],
+                "active_work": board["active_work"],
                 "read_up_to": rows[-1]["id"] if rows else last[0] if last else 0,
                 "rules": [r["text"] for r in board["rules"]], "waiting_on_you": {
             f"{self.person}_said": [dict(r) for r in said],
@@ -994,20 +1103,25 @@ class Team(duties.Duties):
         self._ran(who)
         return {}
 
-    READS = ("board", "history", "start", "finish", "failed", "outbox", "sent", "log")
-    RELAY = ("heard", "answered", "drop_rule", "drop_duty", "pause", "add")
+    READS = ("board", "pulse", "history", "start", "finish", "failed", "outbox", "sent", "log")
+    RELAY = ("heard", "answered", "drop_rule", "drop_duty", "pause", "add", "working", "note")
+    PERSON = ("board", "pulse", "history", "log", "heard", "answered", "drop_rule", "drop_duty", "pause", "working", "note", "add")
     CARRIES = ("add", "outside_note", "outside_close", "outside_log")
 
     def handle(self, who: str, verb: str, args: dict) -> dict:
         method = getattr(self, f"do_{verb}", None)
-        if not method or who not in self.members:
+        if not method or (who not in self.members and who != self.person):
             raise Refused(f"unknown request {verb!r}")
-        if self.members[who].get("relay") and verb not in (*self.READS, *self.RELAY):
-            raise Refused("the relay passes messages; it does not take part")
-        if who in self.connectors and verb not in self.CARRIES:
-            raise Refused(f"{who} is a connector: it carries facts with {', '.join(self.CARRIES)} and takes no part in the work")
-        if who not in self.connectors and verb.startswith("outside_"):
-            raise Refused("only a connector can do that")
+        if who == self.person:
+            if verb not in self.PERSON:
+                raise Refused(f"{self.person} is the owner, not a team member; use pulse, board, history, heard, working, note, add, answered or pause")
+        else:
+            if self.members[who].get("relay") and verb not in (*self.READS, *self.RELAY):
+                raise Refused("the relay passes messages; it does not take part")
+            if who in self.connectors and verb not in self.CARRIES:
+                raise Refused(f"{who} is a connector: it carries facts with {', '.join(self.CARRIES)} and takes no part in the work")
+            if who not in self.connectors and verb.startswith("outside_"):
+                raise Refused("only a connector can do that")
         with store.write(self.db):
             if verb not in self.READS and who in self.workers:
                 if store.get_meta(self.db, "paused"):
@@ -1043,6 +1157,12 @@ def load_settings(path: Path) -> dict:
     uids = [m["uid"] for m in settings["members"].values()]
     if len(set(uids)) != len(uids):
         raise Refused("two members share an account, so the board cannot tell them apart")
+    person_uid = settings.get("person_uid")
+    if person_uid is not None:
+        if isinstance(person_uid, bool) or not isinstance(person_uid, int):
+            raise Refused("person_uid is an integer account id")
+        if person_uid in uids:
+            raise Refused("the person cannot share an account with a member")
     duties.declared(settings.get("duties", []), roles(settings["members"])[2])
     return settings
 
@@ -1053,6 +1173,8 @@ class Server(socketserver.ThreadingUnixStreamServer):
     def __init__(self, team: Team, path: Path):
         self.team, self.lock = team, threading.Lock()
         self.names = {m["uid"]: name for name, m in team.members.items()}
+        if team.person_uid is not None:
+            self.names[team.person_uid] = team.person
         path.unlink(missing_ok=True)
         super().__init__(str(path), Handler)
         os.chmod(path, 0o666)  # anyone may connect; only a known account is answered
@@ -1098,24 +1220,89 @@ def serve(settings_path: Path) -> None:
             server.serve_forever(poll_interval=1)
 
 
-def request(verb: str, args: dict, path: str | None = None) -> dict:
+def raw_exchange(payload: bytes, path: str | None = None) -> bytes:
+    """Send one framed JSON request line to a local Unix board socket and return the single reply line."""
     path = path or os.environ.get(SOCKET_ENV)
     if not path:
         raise Refused(f"set {SOCKET_ENV} to the board's socket")
+    if path.startswith("ssh://"):
+        raise Refused("raw requires a local Unix socket path, not ssh://")
+    line = payload if payload.endswith(b"\n") else payload + b"\n"
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(15)
-        conn.connect(path)
         try:
-            conn.sendall(json.dumps({"verb": verb, "args": args}).encode() + b"\n")
+            conn.connect(path)
+        except OSError as exc:
+            raise Refused(f"cannot connect to {path}: {exc.strerror or exc}") from None
+        try:
+            conn.sendall(line)
         except TimeoutError:
             raise
         except OSError:
             pass  # refused before all of it was read; the answer says why
-        with conn.makefile() as reader:
+        with conn.makefile("rb") as reader:
             answer = reader.readline()
     if not answer:
         raise Refused("the board closed the connection without an answer")
-    reply = json.loads(answer)
-    if "refused" in reply:
-        raise Refused(reply["refused"])
-    return reply["ok"]
+    return answer
+
+
+def _ssh_exchange(payload: bytes, target_url: str) -> bytes:
+    """Forward one JSON request line over SSH stdin to `workboard team --socket <path> raw` on the remote host."""
+    parsed = urlparse(target_url)
+    if parsed.scheme != "ssh" or not parsed.hostname:
+        raise Refused("write an SSH board address as ssh://[user@]host[:port][/path/to/board.sock]")
+    target = f"{parsed.username}@{parsed.hostname}" if parsed.username else parsed.hostname
+    remote_sock = parsed.path or DEFAULT_REMOTE_SOCKET
+    if not SAFE_REMOTE_PATH.fullmatch(remote_sock):
+        raise Refused(f"unsafe remote socket path {remote_sock!r}")
+    port_args = ["-p", str(parsed.port)] if parsed.port else []
+    line = payload if payload.endswith(b"\n") else payload + b"\n"
+    try:
+        done = subprocess.run(
+            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", *port_args, target,
+             f"workboard team --socket {shlex.quote(remote_sock)} raw"],
+            input=line, capture_output=True, timeout=20, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refused(f"SSH request to {target} timed out") from None
+    except OSError as exc:
+        raise Refused(f"cannot start ssh: {exc}") from None
+    out_line = done.stdout.splitlines()[0] if done.stdout else b""
+    if out_line:
+        return out_line + b"\n"
+    err = done.stderr.decode("utf-8", errors="replace").strip()[-300:]
+    raise Refused(f"cannot reach board on {target} over SSH" + (f": {err}" if err else ""))
+
+
+_PREFERRED_TEAM_TARGET: dict[str, str] = {}
+
+
+def request(verb: str, args: dict, path: str | None = None) -> dict:
+    raw_spec = path or os.environ.get(SOCKET_ENV)
+    if not raw_spec:
+        raise Refused(f"set {SOCKET_ENV} to the board's socket")
+    targets = [part.strip() for part in raw_spec.split(",") if part.strip()]
+    pref = _PREFERRED_TEAM_TARGET.get(raw_spec)
+    if pref in targets:
+        ordered = [pref, *[t for t in targets if t != pref]]
+    else:
+        ordered = targets
+    payload = json.dumps({"verb": verb, "args": args}).encode() + b"\n"
+    last_err: Refused | None = None
+    for idx, candidate in enumerate(ordered):
+        try:
+            answer = _ssh_exchange(payload, candidate) if candidate.startswith("ssh://") else raw_exchange(payload, candidate)
+            reply = json.loads(answer.decode("utf-8"))
+            if "refused" in reply:
+                raise Refused(reply["refused"])
+            _PREFERRED_TEAM_TARGET[raw_spec] = candidate
+            return reply["ok"]
+        except Refused as exc:
+            last_err = exc
+            msg = str(exc)
+            unreachable = msg.startswith(("cannot connect to ", "cannot reach board on ", "SSH request to ", "cannot start ssh:"))
+            if not unreachable or idx == len(ordered) - 1:
+                raise
+    assert last_err is not None
+    raise last_err

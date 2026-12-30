@@ -742,7 +742,8 @@ class Connector(Board):
             ("withdraw", {"update": update, "reason": "x"}), ("pick", {"feedback": said}),
             ("respond", {"feedback": said, "how": "answer", "text": "x"}), ("heard", {"text": "yes, approved"}),
             ("answered", {"question": 1, "choice": 1}), ("drop_rule", {"rule": 1}), ("pause", {"on": "yes"}),
-            ("history", {"item": item}), ("log", {}), ("outbox", {}), ("sent", {"post": 1}), ("board", {}), ("start", {}), ("finish", {"read_up_to": 1}),
+            ("history", {"item": item}), ("log", {}), ("outbox", {}), ("sent", {"post": 1}), ("board", {}), ("pulse", {}),
+            ("working", {"key": "x", "summary": "y"}), ("start", {}), ("finish", {"read_up_to": 1}),
             ("unask", {"question": 1, "reason": "x"}), ("did", {"duty": 1, "saw": "x"}), ("cannot", {"duty": 1, "because": "x"}),
             ("propose", {"title": "x", "what": "x", "owner": "watch", "standin": "fix", "hours": 24, "why": "x"}),
             ("accept", {"duty": 1}), ("decline", {"duty": 1, "reason": "x"}), ("drop_duty", {"duty": 1}), ("failed", {"why": "x"}))
