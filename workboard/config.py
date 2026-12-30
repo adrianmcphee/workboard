@@ -115,6 +115,13 @@ class Config:
         return bool(self.coordinator_url)
 
     @property
+    def has_coordinator(self) -> bool:
+        return bool(
+            self.coordinator_url or self.coordinator_bind or self.coordinator_host
+            or self.coordinator_tags_configured or self.coordinator_handoff_remote
+        )
+
+    @property
     def handoff_remote(self) -> str:
         return self.coordinator_handoff_remote or self.remote
 

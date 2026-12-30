@@ -105,22 +105,22 @@ def _revoked_hosts(conn: sqlite3.Connection) -> set[str]:
     return {str(r[0]) for r in conn.execute("SELECT host_id FROM hosts WHERE revoked=1").fetchall()}
 
 
-def _other_harnesses_live(conn: sqlite3.Connection, cfg: Config, harness: str, now: float,
-                          alive=pid_alive) -> tuple[bool, list[set[str]]]:
-    """Whether any worker of a different harness is alive locally or on a fresh remote host, plus their tag sets."""
-    live = False
-    tag_sets: list[set[str]] = []
-    if any(alive(r["pid"]) for r in conn.execute("SELECT pid FROM workers WHERE harness != ?", (harness,)).fetchall()):
-        live = True
-        tag_sets.append(set(cfg.effective_tags))
+def _live_worker_capabilities(conn: sqlite3.Connection, cfg: Config, now: float,
+                              alive=pid_alive) -> list[tuple[str, set[str]]]:
+    """Every active (harness, host_tags) pair across local workers and fresh remote hosts."""
+    pairs: list[tuple[str, set[str]]] = []
+    local_tags = set(cfg.effective_tags)
+    local_harnesses = {str(r["harness"]) for r in conn.execute("SELECT harness, pid FROM workers").fetchall() if alive(r["pid"])}
+    for h_name in local_harnesses:
+        pairs.append((h_name, local_tags))
     cutoff = now - max(float(cfg.heartbeat_ttl_s), 60.0)
     for row in conn.execute("SELECT tags_json, slots_json FROM hosts WHERE revoked=0 AND last_seen_at>=?",
                             (cutoff,)).fetchall():
-        slots = store.loads_dict(row["slots_json"])
-        if any(k != harness and int(v or 0) > 0 for k, v in slots.items()):  # type: ignore[arg-type]
-            live = True
-            tag_sets.append(set(store.loads(row["tags_json"])))
-    return live, tag_sets
+        htags = set(store.loads(row["tags_json"]))
+        for h_name, count in store.loads_dict(row["slots_json"]).items():
+            if int(count or 0) > 0:  # type: ignore[arg-type]
+                pairs.append((str(h_name), htags))
+    return pairs
 
 
 def _refresh(conn: sqlite3.Connection, cfg: Config, now: float, alive=pid_alive) -> None:
@@ -218,32 +218,27 @@ def claim(conn: sqlite3.Connection, cfg: Config, harness: str, worker: str, pid:
         if cfg.review_required and not task_id:
             waiting = conn.execute("SELECT * FROM tasks WHERE status='AWAITING_REVIEW' "
                                    "ORDER BY priority DESC, updated_at ASC").fetchall()
-            others_live, other_tag_sets = _other_harnesses_live(conn, cfg, harness, now, alive)
-            pick = None
-            for prefer_platform_match in (True, False):
-                for row in waiting:
-                    req = store.loads(row["requires_json"])
-                    me_matches = satisfies_requires(req, tags_set)
-                    if prefer_platform_match and not me_matches:
+            live_pairs = _live_worker_capabilities(conn, cfg, now, alive)
+            eligible: list[tuple[tuple, sqlite3.Row]] = []
+            for row in waiting:
+                if directives.claim_blocker(conn, harness=harness, role="review", task_id=row["task_id"], now=now):
+                    continue
+                author_h = row["author_harness"]
+                req = store.loads(row["requires_json"])
+                me_matches = satisfies_requires(req, tags_set)
+                waited = now - (row["updated_at"] or now) >= cfg.review_fallback_s
+                if not me_matches and not waited:
+                    # Defer only if an independent reviewer (harness != author_harness) is actually live on a host matching `requires`.
+                    if any(h != author_h and satisfies_requires(req, ts) for h, ts in live_pairs):
                         continue
-                    if not prefer_platform_match and not me_matches:
-                        # Defer if a cross-harness worker on a host matching `requires` is live and wait hasn't elapsed
-                        waited_platform = now - (row["updated_at"] or now) >= cfg.review_fallback_s
-                        if not waited_platform and any(satisfies_requires(req, ts) for ts in other_tag_sets):
-                            continue
-                    if directives.claim_blocker(conn, harness=harness, role="review", task_id=row["task_id"], now=now):
-                        continue
-                    if row["avoid_harness"] == harness and len(waiting) > 1:
-                        continue
-                    independent = row["author_harness"] != harness
-                    waited = now - (row["updated_at"] or now) >= cfg.review_fallback_s
-                    if independent or not cfg.cross_harness or not others_live or waited:
-                        pick = row
-                        break
-                if pick is not None:
-                    break
-            if pick is not None:
-                return _lease(conn, cfg, pick, "REVIEWING", "review", harness, worker, pid,
+                independent = author_h != harness
+                others_for_author = any(h != author_h for h, _ in live_pairs)
+                if independent or not cfg.cross_harness or not others_for_author or waited:
+                    rank_key = (row["avoid_harness"] == harness, not me_matches, -int(row["priority"]), float(row["updated_at"] or 0))
+                    eligible.append((rank_key, row))
+            if eligible:
+                eligible.sort(key=lambda pair: pair[0])
+                return _lease(conn, cfg, eligible[0][1], "REVIEWING", "review", harness, worker, pid,
                               cfg.review_lease_min, now, host_id=host_id)
         if review_only:
             blocker = directives.claim_blocker(conn, harness=harness, role="review", now=now) if not task_id else None

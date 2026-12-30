@@ -45,14 +45,45 @@ def out(cwd: Path, *args: str) -> str:
 
 
 def fetch(cfg: Config) -> None:
-    out(cfg.repo, "fetch", "--prune", cfg.remote)
+    with repo_lock(cfg):
+        out(cfg.repo, "fetch", "--prune", cfg.remote)
 
 
-def fetch_handoff_ref(cwd: Path, remote: str, ref: str) -> str | None:
-    res = git(cwd, "fetch", "--quiet", remote, ref)
+@contextmanager
+def repo_lock(cfg: Config) -> Iterator[None]:
+    """Serialize local git fetch and worktree metadata operations across concurrent worker slots on one host."""
+    cfg.state.mkdir(parents=True, exist_ok=True)
+    with open(cfg.state / "repo.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _cache_ref(ref: str) -> str:
+    suffix = ref[len("refs/workboard/"):] if ref.startswith("refs/workboard/") else ref.lstrip("/")
+    return f"refs/workboard-cache/{suffix}"
+
+
+def fetch_handoff_ref(cwd: Path, remote: str, ref: str, *, state: Path | None = None) -> str | None:
+    """Fetch a remote handoff ref into a dedicated local cache ref so concurrent slots never race on FETCH_HEAD."""
+    local_ref = _cache_ref(ref)
+    if state is not None:
+        state.mkdir(parents=True, exist_ok=True)
+        with open(state / "repo.lock", "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                res = git(cwd, "fetch", "--quiet", remote, f"+{ref}:{local_ref}")
+                if res.returncode != 0:
+                    return None
+                return out(cwd, "rev-parse", "--verify", local_ref)
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    res = git(cwd, "fetch", "--quiet", remote, f"+{ref}:{local_ref}")
     if res.returncode != 0:
         return None
-    return out(cwd, "rev-parse", "--verify", "FETCH_HEAD")
+    return out(cwd, "rev-parse", "--verify", local_ref)
 
 
 def _branch_holder(repo: Path, branch: str) -> Path | None:
@@ -124,7 +155,7 @@ def prune_handoff_refs(cfg: Config, task_id: str) -> None:
 def verify_remote_candidate(cfg: Config, task_id: str, candidate_sha: str) -> tuple[bool, str]:
     """Confirm the candidate commit is the exact tip of refs/workboard/tasks/<id> on the handoff remote."""
     fetch(cfg)
-    tip = fetch_handoff_ref(cfg.repo, cfg.handoff_remote, task_ref(task_id))
+    tip = fetch_handoff_ref(cfg.repo, cfg.handoff_remote, task_ref(task_id), state=cfg.state)
     if not tip:
         return False, f"handoff ref {task_ref(task_id)} was not found on {cfg.handoff_remote}"
     if tip != candidate_sha:
@@ -164,59 +195,64 @@ def prepare_worktree(cfg: Config, task_id: str, branch: str, *, role: str,
                      use_refs: bool = False) -> Path:
     """Open or sync the task worktree, hydrating from refs/workboard/* when multi-machine handoff is active."""
     if not use_refs:
-        return ensure_worktree(cfg, task_id, branch)
+        with repo_lock(cfg):
+            return ensure_worktree(cfg, task_id, branch)
     fetch(cfg)
-    git(cfg.repo, "worktree", "prune")
     remote = cfg.handoff_remote
-    fetched_wip = fetch_handoff_ref(cfg.repo, remote, wip_ref(task_id)) if (role == "author" and wip_sha) else None
-    effective_wip = wip_sha if (fetched_wip and git(cfg.repo, "cat-file", "-t", str(wip_sha)).stdout.strip() == "commit") else fetched_wip
-    path, already_matches = _pick_clean_worktree(cfg, task_id, role, effective_wip)
-    if already_matches:
-        return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    holder = _branch_holder(cfg.repo, branch)
-    can_use_branch = holder is None or holder == path.resolve()
+    fetched_wip = (fetch_handoff_ref(cfg.repo, remote, wip_ref(task_id), state=cfg.state)
+                   if (role == "author" and wip_sha) else None)
+    with repo_lock(cfg):
+        git(cfg.repo, "worktree", "prune")
+        effective_wip = wip_sha if (fetched_wip and git(cfg.repo, "cat-file", "-t", str(wip_sha)).stdout.strip() == "commit") else fetched_wip
+        path, already_matches = _pick_clean_worktree(cfg, task_id, role, effective_wip)
+        if already_matches:
+            return path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        holder = _branch_holder(cfg.repo, branch)
+        can_use_branch = holder is None or holder == path.resolve()
 
-    if role in ("review", "land"):
-        tip = fetch_handoff_ref(cfg.repo, remote, task_ref(task_id))
-        target = candidate_sha or tip
-        if not target or git(cfg.repo, "cat-file", "-t", target).stdout.strip() != "commit":
-            raise RuntimeError(f"candidate {target or task_ref(task_id)} is not available on {remote}")
+        if role in ("review", "land"):
+            res = git(cfg.repo, "fetch", "--quiet", remote, f"+{task_ref(task_id)}:{_cache_ref(task_ref(task_id))}")
+            tip = out(cfg.repo, "rev-parse", "--verify", _cache_ref(task_ref(task_id))) if res.returncode == 0 else None
+            target = candidate_sha or tip
+            if not target or git(cfg.repo, "cat-file", "-t", target).stdout.strip() != "commit":
+                raise RuntimeError(f"candidate {target or task_ref(task_id)} is not available on {remote}")
+            if not (path / ".git").exists():
+                if role == "land" and can_use_branch:
+                    out(cfg.repo, "worktree", "add", "-B", branch, str(path), target)
+                else:
+                    out(cfg.repo, "worktree", "add", "--detach", str(path), target)
+            else:
+                if role == "land" and can_use_branch:
+                    out(path, "checkout", "--force", "-B", branch, target)
+                else:
+                    out(path, "checkout", "--force", "--detach", target)
+                out(path, "clean", "-fdq")
+            return path
+
+        # Author checkout: restore dirty WIP snapshot if present, else task ref, else remote main.
+        local_branch = branch if can_use_branch else f"{branch}-host"
+        if not can_use_branch and _branch_holder(cfg.repo, local_branch) not in (None, path.resolve()):
+            local_branch = f"{branch}-{os.getpid()}"
+        if effective_wip:
+            base = out(cfg.repo, "rev-parse", f"{effective_wip}^1")
+            if not (path / ".git").exists():
+                out(cfg.repo, "worktree", "add", "-B", local_branch, str(path), effective_wip)
+            else:
+                out(path, "checkout", "--force", "-B", local_branch, effective_wip)
+                out(path, "clean", "-fdq")
+            out(path, "reset", "--mixed", base)
+            return path
+
+        res = git(cfg.repo, "fetch", "--quiet", remote, f"+{task_ref(task_id)}:{_cache_ref(task_ref(task_id))}")
+        tip = out(cfg.repo, "rev-parse", "--verify", _cache_ref(task_ref(task_id))) if res.returncode == 0 else None
+        start = tip or cfg.remote_main
         if not (path / ".git").exists():
-            if role == "land" and can_use_branch:
-                out(cfg.repo, "worktree", "add", "-B", branch, str(path), target)
-            else:
-                out(cfg.repo, "worktree", "add", "--detach", str(path), target)
+            out(cfg.repo, "worktree", "add", "-B", local_branch, str(path), start)
         else:
-            if role == "land" and can_use_branch:
-                out(path, "checkout", "--force", "-B", branch, target)
-            else:
-                out(path, "checkout", "--force", "--detach", target)
+            out(path, "checkout", "--force", "-B", local_branch, start)
             out(path, "clean", "-fdq")
         return path
-
-    # Author checkout: restore dirty WIP snapshot if present, else task ref, else remote main.
-    local_branch = branch if can_use_branch else f"{branch}-host"
-    if not can_use_branch and _branch_holder(cfg.repo, local_branch) not in (None, path.resolve()):
-        local_branch = f"{branch}-{os.getpid()}"
-    if effective_wip:
-        base = out(cfg.repo, "rev-parse", f"{effective_wip}^1")
-        if not (path / ".git").exists():
-            out(cfg.repo, "worktree", "add", "-B", local_branch, str(path), effective_wip)
-        else:
-            out(path, "checkout", "--force", "-B", local_branch, effective_wip)
-            out(path, "clean", "-fdq")
-        out(path, "reset", "--mixed", base)
-        return path
-
-    tip = fetch_handoff_ref(cfg.repo, remote, task_ref(task_id))
-    start = tip or cfg.remote_main
-    if not (path / ".git").exists():
-        out(cfg.repo, "worktree", "add", "-B", local_branch, str(path), start)
-    else:
-        out(path, "checkout", "--force", "-B", local_branch, start)
-        out(path, "clean", "-fdq")
-    return path
 
 
 def ensure_worktree(cfg: Config, task_id: str, branch: str) -> Path:

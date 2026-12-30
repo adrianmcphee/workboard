@@ -333,7 +333,7 @@ def list_hosts(conn: sqlite3.Connection, cfg: Config, now: float | None = None) 
 
 
 def uses_handoff_refs(cfg: Config, conn: sqlite3.Connection | None = None) -> bool:
-    if cfg.is_remote_worker or cfg.handoff_refs or bool(cfg.coordinator_bind):
+    if cfg.has_coordinator or cfg.handoff_refs:
         return True
     if conn is not None:
         return conn.execute("SELECT 1 FROM hosts WHERE revoked=0 LIMIT 1").fetchone() is not None
@@ -841,7 +841,7 @@ class Coordinator:
                 return {"status": None, "lease_lost": True}
             if ok:
                 gitops.fetch(self.cfg)
-                gitops.fetch_handoff_ref(self.cfg.repo, self.cfg.handoff_remote, gitops.task_ref(tid))
+                gitops.fetch_handoff_ref(self.cfg.repo, self.cfg.handoff_remote, gitops.task_ref(tid), state=self.cfg.state)
                 cand = str(row["candidate_sha"] or "")
                 if (not landed_sha
                         or gitops.git(self.cfg.repo, "cat-file", "-t", landed_sha).stdout.strip() != "commit"

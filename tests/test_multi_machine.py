@@ -109,7 +109,7 @@ class MultiMachineCase(unittest.TestCase):
     beta_account = "acc-beta"
 
     def setUp(self) -> None:
-        temp = tempfile.TemporaryDirectory(prefix="wb-multi-")
+        temp = tempfile.TemporaryDirectory(prefix="wb-multi-", ignore_cleanup_errors=True)
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
         for key, value in IDENTITY.items():
@@ -779,6 +779,48 @@ class SshTransportAuditsUsageAndOpsBridge(MultiMachineCase):
         Worker(self.linux_cfg, "beta", once=True).run()
         self.assertEqual(self.status("roam-slice"), "DONE")
         self.assertIn("roam-slice.txt", self.remote_files())
+
+    def test_concurrent_multi_slot_single_harness_per_host_fleet(self) -> None:
+        # Reproduce the real two-machine `workboard up` setup: master-linux runs 2 concurrent `alpha`
+        # worker processes only, while worker-macos runs 2 concurrent `beta` worker processes only
+        # (`can_land = True`), with 180s review fallback.
+        from workboard import control
+        coordinator.set_host_can_land(self.master_conn, "worker-macos", True)
+        self.add_task("linux-api", requires="[linux]")
+        self.add_task("mac-ui", requires="[macos]")
+        self.add_task("shared-1")
+        self.add_task("shared-2")
+        self.sync_master()
+
+        mac_conn = store.connect(self.macos_cfg)
+        self.addCleanup(mac_conn.close)
+
+        def stop_all() -> None:
+            p1 = control.stop_now(self.macos_cfg, mac_conn, "beta")
+            p2 = control.stop_now(self.master_cfg, self.master_conn, "alpha")
+            control.wait_stopped(mac_conn, p1, timeout_s=5.0)
+            control.wait_stopped(self.master_conn, p2, timeout_s=5.0)
+
+        self.addCleanup(stop_all)
+        start_t = time.time()
+        control.set_slots(self.master_cfg, self.master_conn, "alpha", 2)
+        control.set_slots(self.macos_cfg, mac_conn, "beta", 2)
+
+        deadline = start_t + 30.0
+        while time.time() < deadline:
+            statuses = [self.status(t) for t in ("linux-api", "mac-ui", "shared-1", "shared-2")]
+            if all(s == "DONE" for s in statuses):
+                break
+            time.sleep(0.3)
+        elapsed = time.time() - start_t
+        stop_all()
+
+        for tid in ("linux-api", "mac-ui", "shared-1", "shared-2"):
+            self.assertEqual(self.status(tid), "DONE", f"{tid} did not land")
+        self.assertLess(elapsed, 30.0)
+        self.assertEqual(self.row("linux-api")["author_harness"], "alpha")
+        self.assertEqual(self.row("mac-ui")["author_harness"], "beta")
+        self.assertLessEqual({"linux-api.txt", "mac-ui.txt", "shared-1.txt", "shared-2.txt"}, self.remote_files())
 
 
 if __name__ == "__main__":

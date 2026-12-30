@@ -57,7 +57,7 @@ class ProjectCase(unittest.TestCase):
     extra_project = ""
 
     def setUp(self) -> None:
-        temp = tempfile.TemporaryDirectory(prefix="workboard-")
+        temp = tempfile.TemporaryDirectory(prefix="workboard-", ignore_cleanup_errors=True)
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
         for key, value in IDENTITY.items():

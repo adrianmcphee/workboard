@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 import sqlite3
+import threading
 import time
 
 from . import audits, compile_queue, coordinator, directives, gitops, harness as runner, prompt, queue, store, usage
@@ -152,8 +153,9 @@ class Worker:
                 self.backend.finish_landing(tid, token, ok=False, reason=detail, takeover_note=t_note)
 
     def run(self) -> int:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, lambda *_: setattr(self, "stop", True))
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, lambda *_: setattr(self, "stop", True))
         self.backend.register_worker(self.id, self.harness.name, self.slot, os.getpid())
         try:
             while not self.stop:
@@ -274,25 +276,28 @@ class Worker:
             passed, why = gitops.run_guards(self.cfg, worktree, log, {"WORKBOARD_TASK": task_id, "WORKBOARD_BRANCH": branch})
             if not passed:
                 problem = why
-            elif use_refs:
-                try:
-                    gitops.push_handoff(self.cfg, worktree, task_id, include_wip=False)
-                except Exception as exc:
-                    if isinstance(self.backend, coordinator.RemoteBackend):
-                        try:
-                            self.backend.client.call("health")
-                        except coordinator.CoordinatorTransportError:
-                            notes_file = self.cfg.handoff(task_id) / "notes.md"
-                            notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
-                            self.backend.spool_rpc(
-                                "task.finish_author",
-                                {"task_id": task_id, "token": token, "ok": True,
-                                 "candidate_sha": gitops.head(worktree), "notes_text": notes_text},
-                                worktree=str(worktree), include_wip=False,
-                            )
-                            return
-                    problem = f"could not push handoff ref: {exc}"
+            else:
+                use_refs = use_refs or self.backend.use_handoff_refs()
+                if use_refs:
+                    try:
+                        gitops.push_handoff(self.cfg, worktree, task_id, include_wip=False)
+                    except Exception as exc:
+                        if isinstance(self.backend, coordinator.RemoteBackend):
+                            try:
+                                self.backend.client.call("health")
+                            except coordinator.CoordinatorTransportError:
+                                notes_file = self.cfg.handoff(task_id) / "notes.md"
+                                notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
+                                self.backend.spool_rpc(
+                                    "task.finish_author",
+                                    {"task_id": task_id, "token": token, "ok": True,
+                                     "candidate_sha": gitops.head(worktree), "notes_text": notes_text},
+                                    worktree=str(worktree), include_wip=False,
+                                )
+                                return
+                        problem = f"could not push handoff ref: {exc}"
         if problem:
+            use_refs = use_refs or self.backend.use_handoff_refs()
             wip_sha: str | None = None
             deferred_wt = ""
             if use_refs:
