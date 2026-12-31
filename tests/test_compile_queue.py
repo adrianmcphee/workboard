@@ -165,6 +165,11 @@ class Shim(unittest.TestCase):
         _, a_txt2, extra_txt2, _ = self.log.read_text().splitlines()[-1].split("|")
         self.assertEqual((a_txt2, extra_txt2), ("second", ""))
         self.assertEqual((slot / "src" / "keep.rs").stat().st_mtime_ns, kept_mtime)
+        # Both release watchers must finish writing before the temporary queue is removed.
+        rows = self.events(released=2)
+        acquired = sorted(row["pid"] for row in rows if row["event"] == "acquired")
+        self.assertEqual(len(acquired), 2)
+        self.assertEqual(sorted(row["pid"] for row in rows if row["event"] == "released"), acquired)
 
 
 class Wiring(ProjectCase):
