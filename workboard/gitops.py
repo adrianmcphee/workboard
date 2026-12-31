@@ -44,9 +44,14 @@ def out(cwd: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+def _fetch_locked(cfg: Config) -> None:
+    """Fetch while the caller owns the repository lock."""
+    out(cfg.repo, "fetch", "--prune", cfg.remote)
+
+
 def fetch(cfg: Config) -> None:
     with repo_lock(cfg):
-        out(cfg.repo, "fetch", "--prune", cfg.remote)
+        _fetch_locked(cfg)
 
 
 @contextmanager
@@ -195,8 +200,7 @@ def prepare_worktree(cfg: Config, task_id: str, branch: str, *, role: str,
                      use_refs: bool = False) -> Path:
     """Open or sync the task worktree, hydrating from refs/workboard/* when multi-machine handoff is active."""
     if not use_refs:
-        with repo_lock(cfg):
-            return ensure_worktree(cfg, task_id, branch)
+        return ensure_worktree(cfg, task_id, branch)
     fetch(cfg)
     remote = cfg.handoff_remote
     fetched_wip = (fetch_handoff_ref(cfg.repo, remote, wip_ref(task_id), state=cfg.state)
@@ -257,17 +261,18 @@ def prepare_worktree(cfg: Config, task_id: str, branch: str, *, role: str,
 
 def ensure_worktree(cfg: Config, task_id: str, branch: str) -> Path:
     """Open the task's worktree from current main, or return the one a previous attempt left."""
-    path = cfg.worktree(task_id)
-    if (path / ".git").exists():
+    with repo_lock(cfg):
+        path = cfg.worktree(task_id)
+        if (path / ".git").exists():
+            return path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        git(cfg.repo, "worktree", "prune")
+        if git(cfg.repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+            out(cfg.repo, "worktree", "add", str(path), branch)
+        else:
+            _fetch_locked(cfg)
+            out(cfg.repo, "worktree", "add", "-b", branch, str(path), cfg.remote_main)
         return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    git(cfg.repo, "worktree", "prune")
-    if git(cfg.repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
-        out(cfg.repo, "worktree", "add", str(path), branch)
-    else:
-        fetch(cfg)
-        out(cfg.repo, "worktree", "add", "-b", branch, str(path), cfg.remote_main)
-    return path
 
 
 def head(worktree: Path) -> str:

@@ -327,6 +327,8 @@ flags = ["--build"]
 
 ## Landing
 
+Creating a local task worktree takes one repository lock across the fetch and branch creation. Other workers can use the repository as soon as the worktree is ready.
+
 With `[land] command` empty, Workboard lands a branch itself:
 
 1. Fetch, then rebase the branch onto main. A conflict aborts the rebase, names the conflicting files, and returns the task to an author.

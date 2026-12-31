@@ -2,13 +2,32 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import fcntl
+from typing import TextIO
 import unittest
+from unittest.mock import patch
 
-from workboard import queue
+from workboard import gitops, queue
 from tests.support import ProjectCase, sh
 
 
 class AuthorReviewLand(ProjectCase):
+    def test_first_local_worktree_fetches_under_one_repository_lock(self) -> None:
+        # A second open of our own lock file must fail promptly instead of waiting forever.
+        flock = fcntl.flock
+        locks: list[int] = []
+
+        def nonblocking(handle: TextIO, operation: int) -> None:
+            if operation == fcntl.LOCK_EX:
+                locks.append(handle.fileno())
+                operation |= fcntl.LOCK_NB
+            flock(handle, operation)
+
+        with patch.object(fcntl, "flock", nonblocking):
+            tree = gitops.prepare_worktree(self.cfg, "first", "workboard/first", role="author")
+        self.assertEqual(len(locks), 1)
+        self.assertEqual(gitops.head(tree), sh(self.repo, "git", "rev-parse", self.cfg.remote_main))
+
     def test_slice_is_authored_reviewed_by_another_harness_landed_and_retired(self) -> None:
         self.task("first", paths="[src/a]")
         self.task("second", depends_on="[first]")
