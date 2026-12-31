@@ -43,7 +43,8 @@ class Shim(unittest.TestCase):
         bin_dir = root / "bin"
         bin_dir.mkdir()
         tool = bin_dir / "faketool"
-        tool.write_text('#!/bin/sh\necho "start ${WORKBOARD_COMPILE_HELD:-none} $*" >> "$LOG"\nsleep "${SLEEP:-1}"\n'
+        tool.write_text('#!/bin/sh\necho "start ${WORKBOARD_COMPILE_HELD:-none} $*" >> "$LOG"\n'
+                        'if [ "$WORKBOARD_TEST_WAIT_FOR_RELEASE" = 1 ]; then read -r release; else sleep "${SLEEP:-1}"; fi\n'
                         'echo "end $*" >> "$LOG"\n')
         tool.chmod(0o755)
         base = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
@@ -100,17 +101,31 @@ class Shim(unittest.TestCase):
         rows = self.events(released=2)
         self.assertNotIn("queued", [r["event"] for r in rows])  # the first build's watcher held no slot
 
+    def wait_for_event(self, event: str, process: subprocess.Popen[bytes]) -> None:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and process.poll() is None:
+            if any(row["event"] == event and row["pid"] == process.pid for row in self.events(released=0)):
+                return
+            time.sleep(0.05)
+        self.fail(f"missing {event} for {process.pid}, exit status {process.poll()}")
+
     def test_a_stopped_waiter_exits_cleanly_and_records_abandoned(self) -> None:
-        holder = subprocess.Popen(["faketool", "build"], env={**self.env, "SLEEP": "2"}, stderr=subprocess.DEVNULL)
-        time.sleep(0.4)
-        waiter = subprocess.Popen(["faketool", "check"], env=self.env, stderr=subprocess.DEVNULL)
-        time.sleep(0.6)
-        view = compile_queue.view(self.state, 1)
-        self.assertEqual([h["pid"] for h in view["holders"]], [holder.pid])  # type: ignore[union-attr]
-        self.assertEqual([w["pid"] for w in view["waiters"]], [waiter.pid])  # type: ignore[union-attr]
-        waiter.send_signal(signal.SIGQUIT)
-        self.assertEqual(waiter.wait(timeout=10), 128 + signal.SIGQUIT)
-        holder.wait(timeout=30)
+        # Hold the slot until the test releases it. Slow startup must not change who is waiting.
+        with subprocess.Popen(["faketool", "build"], env={**self.env, "WORKBOARD_TEST_WAIT_FOR_RELEASE": "1"},
+                              stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as holder:
+            self.wait_for_event("acquired", holder)
+            waiter = subprocess.Popen(["faketool", "check"], env=self.env, stderr=subprocess.DEVNULL)
+            try:
+                self.wait_for_event("queued", waiter)
+                view = compile_queue.view(self.state, 1)
+                self.assertEqual([h["pid"] for h in view["holders"]], [holder.pid])  # type: ignore[union-attr]
+                self.assertEqual([w["pid"] for w in view["waiters"]], [waiter.pid])  # type: ignore[union-attr]
+                waiter.send_signal(signal.SIGQUIT)
+                self.assertEqual(waiter.wait(timeout=10), 128 + signal.SIGQUIT)
+            finally:
+                holder.communicate(b"release\n", timeout=10)
+                waiter.wait(timeout=10)
+        self.assertEqual(holder.returncode, 0)
         rows = self.events(released=1)
         self.assertEqual([r["event"] for r in rows if r["pid"] == waiter.pid], ["queued", "abandoned"])
         self.assertEqual(compile_queue.view(self.state, 1)["waiters"], [])
