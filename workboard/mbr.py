@@ -308,9 +308,11 @@ def incident(raw: object, prefix: str) -> Record | None:
     status = plain(raw["caseStatus"]) if raw.get("caseStatus") else ""
     case_id = raw.get("caseId") if isinstance(raw.get("caseId"), str) and UUID.fullmatch(raw["caseId"]) else ""
     created = plain(raw.get("createdAt"))
+    # The source keeps an incident's peak severity after a critical signal
+    # recovers. The board keeps its original title across subsequent updates.
     return Record("incident", raw["id"], f"{prefix}:incident:{raw['id']}", status, signal_, severity, created,
-                  f"Incident: {where} {part}, {severity}, {signal_}"[:MAX_TITLE],
-                  f"Move Big Rocks incident in {where}, component {part}. Severity {severity}, signal {signal_}, "
+                  f"Incident: {where} {part}, initially {signal_}"[:MAX_TITLE],
+                  f"Move Big Rocks incident in {where}, component {part}. Peak severity {severity}, initial signal {signal_}, "
                   f"case status {status or 'none'}. Created {created}.", "", case_id)
 
 
@@ -398,15 +400,16 @@ def firing_words(found: Alerts | None) -> str:
 
 
 def with_alerts(record: Record, found: Alerts | None) -> Record:
-    """An incident as it goes on the board: its title names up to three alerts and its details list them all.
+    """An incident as it goes on the board: its title names up to three firing alerts.
 
     `found` is nothing when the alerts could not be read, and the details say so. The title takes as many of
-    the three names as fit in the board's limit, and says how many alerts there are besides."""
+    the three names as fit. The details retain the status of every named alert."""
     if found is None:
         return dataclasses.replace(record, details=f"{record.details} {UNNAMED}")
-    names, title = [name for name, _ in found.named], record.title
+    title = record.title
+    names = [name for name, status in found.named if status == "firing" and record.signal == "firing"]
     for count in range(min(3, len(names)), 0, -1):
-        rest = len(names) - count + found.more
+        rest = len(names) - count
         wider = f"{record.title}: {', '.join(names[:count])}{f' and {rest} more' if rest else ''}"
         if len(wider) <= MAX_TITLE:
             title = wider
@@ -448,7 +451,7 @@ def is_again(kind: str, was: dict, now: dict, settings: Settings) -> bool:
 
 def changes(kind: str, was: dict, now: dict) -> list[str]:
     """What changed among the three fields the connector acts on, in words."""
-    names = {"incident": ("the case status", "the severity"), "issue": ("the status", "the level"),
+    names = {"incident": ("the case status", "the peak severity"), "issue": ("the status", "the level"),
              "case": ("the status", "the priority")}[kind]
     pairs = (("the signal", "signal"),) if kind == "incident" else ()
     return [f"{name} went from {was.get(key) or 'none'} to {now[key] or 'none'}"

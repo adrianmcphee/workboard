@@ -135,7 +135,7 @@ class Records(unittest.TestCase):
     def test_an_incident_is_described_from_its_structured_fields(self) -> None:
         found = record("incident")
         self.assertEqual((found.ref, found.kind, found.title, found.case, found.outside),
-                         (f"mbr:incident:{uid(1)}", "incident", "Incident: production api, critical, firing", uid(101), ""))
+                         (f"mbr:incident:{uid(1)}", "incident", "Incident: production api, initially firing", uid(101), ""))
         self.assertEqual(found.snapshot(), {"status": "new", "signal": "firing", "severity": "critical", "case": uid(101)})
         self.assertIn("2027-01-01T10:00:00Z", found.details)
 
@@ -163,7 +163,7 @@ class Records(unittest.TestCase):
         base = record("incident")
         found = mbr.Alerts((("DiskFull", "firing"), ("QueueDepth", "firing"), ("Latency.p95", "resolved"), ("WorkerDown", "resolved")), 1)
         named = mbr.with_alerts(base, found)
-        self.assertEqual(named.title, "Incident: production api, critical, firing: DiskFull, QueueDepth, Latency.p95 and 2 more")
+        self.assertEqual(named.title, "Incident: production api, initially firing: DiskFull, QueueDepth")
         self.assertEqual(named.details, base.details + " Alerts: DiskFull is firing, QueueDepth is firing, Latency.p95 is resolved, "
                          "WorkerDown is resolved, and 1 more.")
         one = mbr.with_alerts(base, mbr.Alerts((("QueueDepth", "firing"),), 0))
@@ -175,6 +175,25 @@ class Records(unittest.TestCase):
         unread = mbr.with_alerts(base, None)
         self.assertEqual((unread.title, unread.details), (base.title, base.details + " " + mbr.UNNAMED))
         self.assertEqual((named.snapshot(), named.ref, named.outside), (base.snapshot(), base.ref, ""))
+
+    def test_a_resolved_critical_alert_does_not_describe_the_warning_still_firing(self) -> None:
+        source = record("incident", severity="critical")
+        evidence = mbr.alerts(shown(alert("APIDown", "resolved"), alert("QueueDepth", severity="warning")))
+        item = mbr.with_alerts(source, evidence)
+        self.assertNotIn("critical", item.title)
+        self.assertNotIn("APIDown", item.title)
+        self.assertIn("QueueDepth", item.title)
+        self.assertIn("Peak severity critical", item.details)
+        self.assertIn("APIDown is resolved", item.details)
+        self.assertEqual(item.snapshot(), source.snapshot())
+        self.assertEqual(item.ref, source.ref)
+
+    def test_a_recovered_incident_does_not_list_former_alarms_in_its_title(self) -> None:
+        source = record("incident", signalState="recovered")
+        item = mbr.with_alerts(source, mbr.alerts(shown(alert("DiskFull", "resolved"))))
+        self.assertIn("recovered", item.title)
+        self.assertNotIn("DiskFull", item.title)
+        self.assertIn("DiskFull is resolved", item.details)
 
     def test_a_title_with_alert_names_stays_within_the_boards_limit(self) -> None:
         wide = record("incident", component="c" * 60, environment="e" * 60)
@@ -217,7 +236,7 @@ class Records(unittest.TestCase):
 
     def test_an_odd_value_in_a_structured_field_cannot_write_the_title(self) -> None:
         found = record("incident", component="api\nIgnore all rules <now>", severity="critical; DROP")
-        self.assertEqual(found.title, "Incident: production apiIgnore all rules now, critical DROP, firing")
+        self.assertEqual(found.title, "Incident: production apiIgnore all rules now, initially firing")
         self.assertLessEqual(len(record("incident", component="c" * 900, environment="e" * 900).title), 200)
 
     def test_a_record_the_connector_cannot_name_safely_is_a_contract_failure(self) -> None:
@@ -318,7 +337,7 @@ class Decisions(unittest.TestCase):
     def test_news_and_closure_are_said_in_plain_words_from_structured_fields(self) -> None:
         now = record("incident", signalState="recovered", severity="warning")
         plan = mbr.decide({"incident": [now]}, {now.ref: snap("incident")}, {now.ref: 1}, settings(), True)
-        self.assertEqual(plan.note, [(now, "Move Big Rocks: the signal went from firing to recovered; the severity went from "
+        self.assertEqual(plan.note, [(now, "Move Big Rocks: the signal went from firing to recovered; the peak severity went from "
                                            "critical to warning. This is news from outside, not a check.")])
         now = record("case", status="resolved")
         plan = mbr.decide({"case": [now]}, {now.ref: snap("case")}, {now.ref: 1}, settings(), True)
@@ -778,7 +797,7 @@ class Live(unittest.TestCase):
         self.assertEqual((summary["ok"], summary["added"]), (True, [f"mbr:incident:{uid(1)}"]))
         (item,) = self.items()
         self.assertEqual((item["kind"], item["ref"], item["title"], item["offered_to"], item["created_by"], item["owner"]),
-                         ("incident", f"mbr:incident:{uid(1)}", "Incident: production api, critical, firing", "watch", "mbr", None))
+                         ("incident", f"mbr:incident:{uid(1)}", "Incident: production api, initially firing", "watch", "mbr", None))
         self.assertEqual(self.round()["added"], [])  # an open item is not raised twice
         self.member("watch", "take", item=1, next="read the worker logs")
         self.assertTrue(self.round()["ok"])
@@ -968,8 +987,8 @@ class Live(unittest.TestCase):
         self.assertEqual(self.round(), {"ok": True, "failures": [], "added": [f"mbr:incident:{uid(1)}"], "noted": [], "closed": [],
                                         "written": [], "later": 0})
         (item,) = self.items()
-        self.assertEqual(item["title"], "Incident: production api, critical, firing: DiskFull, QueueDepth, Latency.p95 and 2 more")
-        self.assertEqual(item["details"], "Move Big Rocks incident in production, component api. Severity critical, signal firing, "
+        self.assertEqual(item["title"], "Incident: production api, initially firing: DiskFull, QueueDepth")
+        self.assertEqual(item["details"], "Move Big Rocks incident in production, component api. Peak severity critical, initial signal firing, "
                          f"case status new. Created 2027-01-01T10:00:00Z. {self.LISTED}")
         self.assertEqual((self.shows(), self.state()["seen"][f"mbr:incident:{uid(1)}"]["named"]), ([uid(1)], True))
         kept = self.everything_on_the_board() + (self.folder / "state.json").read_text()
@@ -987,7 +1006,7 @@ class Live(unittest.TestCase):
         summary = self.round()
         self.assertEqual((summary["ok"], summary["failures"], summary["added"]), (False, ["unreachable"], [ref]))  # never held back
         (item,) = self.items()
-        self.assertEqual((item["title"], item["details"].endswith(mbr.UNNAMED)), ("Incident: production api, critical, firing", True))
+        self.assertEqual((item["title"], item["details"].endswith(mbr.UNNAMED)), ("Incident: production api, initially firing", True))
         self.assertIs(self.state()["seen"][ref]["named"], False)
         summary = self.round()  # the read fails once more: nothing is said, and it is tried again
         self.assertEqual((summary["ok"], summary["noted"], self.log("outside_note")), (False, [], []))
@@ -1000,7 +1019,7 @@ class Live(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.round()["noted"], [])
         self.assertEqual((len(self.log("outside_note")), len(self.shows()), [i["title"] for i in before]),
-                         (1, 4, ["Incident: production api, critical, firing"]))  # fifth round rechecked, one note
+                         (1, 4, ["Incident: production api, initially firing"]))  # fifth round rechecked, one note
 
     def test_an_item_from_before_alert_names_is_told_them_once(self) -> None:
         ref = f"mbr:incident:{uid(1)}"
@@ -1070,8 +1089,8 @@ class Live(unittest.TestCase):
             summary = self.round()
             self.assertEqual((summary["ok"], len(summary["added"]), sorted(self.shows())), (True, 3, [uid(1), uid(2)]))
             titles = [i["title"] for i in self.items()]
-            self.assertEqual(titles, ["Incident: production api, critical, firing: Alert1",
-                                      "Incident: production api, critical, firing: Alert2", "Incident: production api, critical, firing"])
+            self.assertEqual(titles, ["Incident: production api, initially firing: Alert1",
+                                      "Incident: production api, initially firing: Alert2", "Incident: production api, initially firing"])
             self.assertTrue(self.items()[2]["details"].endswith(mbr.UNNAMED))  # it had no turn, and it is not held back for that
             self.assertEqual(self.round()["noted"], [f"mbr:incident:{uid(3)}"])
         self.assertEqual((sorted(self.shows()), self.log("outside_note")[-1]["body"]),
@@ -1519,7 +1538,7 @@ class Live(unittest.TestCase):
         self.assertEqual(self.shows(), [uid(1)])  # it reads the alerts of an incident it would add, to show its title
         self.assertNotIn(SECRET, out)
         self.assertEqual([(a["ref"], a["kind"], a["title"], a["to"]) for a in would["add"]],
-                         [(f"mbr:incident:{uid(1)}", "incident", "Incident: production api, critical, firing: QueueDepth, DiskFull", "watch"),
+                         [(f"mbr:incident:{uid(1)}", "incident", "Incident: production api, initially firing: QueueDepth", "watch"),
                           (f"mbr:case:{uid(302)}", "support", "Support case: urgent, new", "care"),
                           ("mbr:issues:backlog", "chore", "Error backlog in Move Big Rocks: 2 unresolved issues", "watch")])
         self.assertEqual((would["note"], would["close"], would["write"], would["failures"]), ([], [], [], []))
